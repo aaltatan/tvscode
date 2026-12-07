@@ -280,7 +280,7 @@ fn displayed<'a>(g: &'a str, buf: &'a mut [u8; 4]) -> &'a str {
 mod tests {
     use std::path::PathBuf;
 
-    use editor_core::{Buffer, Command, Range, Selection};
+    use editor_core::{Buffer, Range, Selection};
 
     use super::*;
 
@@ -315,9 +315,7 @@ mod tests {
     fn draws_gutter_text_and_cursor() {
         let mut app = app_with("ab\n\tc\x01");
 
-        app.editor
-            .execute(&Command::CursorDown { select: false })
-            .unwrap();
+        app.editor.cursor_down(false);
 
         let (rows, cursor) = screen_text(&mut app, 12, 3);
 
@@ -332,9 +330,7 @@ mod tests {
     fn scrolls_horizontally_to_the_cursor_and_clips_wide_chars() {
         let mut app = app_with("漢字漢字漢字");
 
-        app.editor
-            .execute(&Command::CursorEnd { select: false })
-            .unwrap();
+        app.editor.cursor_end(false);
 
         let (rows, cursor) = screen_text(&mut app, 10, 2);
 

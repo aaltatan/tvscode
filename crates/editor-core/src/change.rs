@@ -89,6 +89,26 @@ impl ChangeSet {
         }
     }
 
+    /// The change set that undoes this one. `before` is the text this set applies to.
+    pub fn inverse(&self, before: &Rope) -> ChangeSet {
+        ChangeSet::new(
+            self.changes
+                .iter()
+                .zip(&self.inserted)
+                .zip(&self.delta_before)
+                .map(|((change, &ins), &delta)| {
+                    let start = (change.start as isize + delta) as usize;
+
+                    Change {
+                        start,
+                        end: start + ins,
+                        text: before.slice(change.start..change.end).to_string(),
+                    }
+                })
+                .collect(),
+        )
+    }
+
     /// Maps a position in the original text to the changed text.
     /// A position inside a replaced range moves to the start (`Before`) or the end (`After`) of the replacement.
     pub fn map(&self, pos: usize, assoc: Assoc) -> usize {
@@ -257,6 +277,10 @@ mod tests {
             for line in 0..rope.len_lines() {
                 prop_assert_eq!(rope.char_to_line(rope.line_to_char(line)), line);
             }
+
+            set.inverse(&Rope::from_str(&text)).apply(&mut rope);
+
+            prop_assert_eq!(rope.to_string(), text);
         }
 
         #[test]

@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use editor_core::command::register_editor_commands;
 use editor_core::keybinding::{Keymap, Resolution, default_layers};
-use editor_core::{Buffer, ContextKeys, Editor, KeyCombo, Registry};
+use editor_core::{
+    Buffer, ClipboardData, ContextKeys, Editor, KeyCombo, Registry, SearchRequest, SearchResult,
+    language,
+};
 use serde_json::json;
 
 use crate::input::{self, Keyboard};
@@ -19,6 +22,19 @@ pub enum Msg {
         version: u64,
         result: io::Result<()>,
     },
+    Searched(SearchResult),
+    /// The system clipboard's text, `None` when it is unavailable.
+    ClipboardText(Option<String>),
+}
+
+/// Work a command asks for that happens outside the UI thread or outside the app.
+pub enum Effect {
+    Save(SaveJob),
+    Search(SearchRequest),
+    /// Put text on the system clipboard (and the terminal's, via OSC 52).
+    Copy(String),
+    /// Read the system clipboard for a paste; the answer comes back as `Msg::ClipboardText`.
+    ReadClipboard,
 }
 
 /// A save to run off the UI thread. The buffer is a cheap snapshot (the rope is shared).
@@ -55,7 +71,11 @@ pub struct App {
     quit_armed: bool,
     saving: bool,
     save_again: bool,
-    save_job: Option<SaveJob>,
+    effects: Vec<Effect>,
+    /// What this app copied last, so a paste of the same text keeps VS Code's paste rules.
+    clipboard: Option<ClipboardData>,
+    /// Searches and clipboard reads in flight. Keys wait until they finish, so they apply in order.
+    waiting: usize,
 }
 
 impl App {
@@ -76,13 +96,58 @@ impl App {
             quit_armed: false,
             saving: false,
             save_again: false,
-            save_job: None,
+            effects: Vec::new(),
+            clipboard: None,
+            waiting: 0,
         }
     }
 
-    /// The save to start, if a command or a finished save asked for one.
-    pub fn take_save_job(&mut self) -> Option<SaveJob> {
-        self.save_job.take()
+    /// Work requested since the last call, for the event loop to start.
+    pub fn take_effects(&mut self) -> Vec<Effect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    /// Whether key input must wait for a search or clipboard read to finish.
+    pub fn busy(&self) -> bool {
+        self.waiting > 0
+    }
+
+    pub fn searched(&mut self, result: SearchResult) {
+        self.waiting = self.waiting.saturating_sub(1);
+
+        self.editor.apply_search(result);
+    }
+
+    /// Finishes a paste with the system clipboard's text, or this app's own copy without it.
+    pub fn clipboard_text(&mut self, text: Option<String>) {
+        self.waiting = self.waiting.saturating_sub(1);
+
+        let text = text.or_else(|| self.clipboard.as_ref().map(|c| c.text.clone()));
+
+        if let Some(text) = text {
+            self.paste(&text);
+        }
+    }
+
+    /// Pastes text, e.g. from the terminal's bracketed paste, as one undo step.
+    pub fn paste(&mut self, text: &str) {
+        if self.loading {
+            return;
+        }
+
+        if let Err(e) = self.editor.paste(text, self.clipboard.as_ref()) {
+            self.status = e;
+        }
+    }
+
+    fn copy(&mut self, data: ClipboardData) {
+        if data.text.is_empty() {
+            return;
+        }
+
+        self.effects.push(Effect::Copy(data.text.clone()));
+
+        self.clipboard = Some(data);
     }
 
     pub fn loaded(&mut self, result: io::Result<Buffer>) {
@@ -97,6 +162,10 @@ impl App {
                 }
 
                 self.editor = Editor::new(buffer);
+
+                if let Some(path) = &self.path {
+                    self.editor.set_language(language::from_path(path));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.status = "New file".into(),
             Err(e) => {
@@ -149,7 +218,7 @@ impl App {
 
         ctx.set("editorReadonly", self.editor.buffer().read_only());
 
-        ctx.set("editorLangId", "plaintext");
+        ctx.set("editorLangId", self.editor.language().id);
 
         ctx
     }
@@ -181,11 +250,14 @@ impl App {
 
         self.status = "Saving…".into();
 
-        self.save_job = Some(SaveJob {
+        // Edits after this point form a new version, so the saved one stays identifiable.
+        self.editor.push_undo_stop();
+
+        self.effects.push(Effect::Save(SaveJob {
             buffer: self.editor.buffer().clone(),
             path,
             version: self.editor.version(),
-        });
+        }));
     }
 
     fn request_quit(&mut self) {
@@ -222,6 +294,30 @@ pub fn registry() -> Registry<App> {
             Ok(())
         });
     }
+
+    registry.register("editor.action.clipboardCopyAction", |app, _| {
+        let data = app.editor.copy();
+
+        app.copy(data);
+
+        Ok(())
+    });
+
+    registry.register("editor.action.clipboardCutAction", |app, _| {
+        let data = app.editor.cut()?;
+
+        app.copy(data);
+
+        Ok(())
+    });
+
+    registry.register("editor.action.clipboardPasteAction", |app, _| {
+        app.waiting += 1;
+
+        app.effects.push(Effect::ReadClipboard);
+
+        Ok(())
+    });
 
     registry
 }
@@ -324,6 +420,12 @@ fn run(registry: &Registry<App>, app: &mut App, id: &str, args: Option<&serde_js
         Some(Err(e)) => app.status = e,
         None => app.status = format!("Command '{id}' is not implemented yet"),
     }
+
+    if let Some(search) = app.editor.take_search() {
+        app.waiting += 1;
+
+        app.effects.push(Effect::Search(search));
+    }
 }
 
 fn chord_label(keys: &[KeyCombo]) -> String {
@@ -344,12 +446,30 @@ mod tests {
         KeyEvent::new(code, mods)
     }
 
+    /// Ctrl, or Cmd on macOS: the modifier of the default keymap's common shortcuts.
+    fn primary(c: char) -> KeyEvent {
+        let m = if cfg!(target_os = "macos") {
+            KeyModifiers::SUPER
+        } else {
+            KeyModifiers::CONTROL
+        };
+
+        key(KeyCode::Char(c), m)
+    }
+
     fn ctrl(c: char) -> KeyEvent {
         key(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
     fn char_key(c: char) -> KeyEvent {
         key(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn save_version(app: &mut App) -> Option<u64> {
+        app.take_effects().into_iter().find_map(|e| match e {
+            Effect::Save(job) => Some(job.version),
+            _ => None,
+        })
     }
 
     fn loaded_app(text: &str) -> App {
@@ -367,7 +487,7 @@ mod tests {
                 { "key": "ctrl+s", "command": "workbench.action.files.save" },
                 { "key": "left", "command": "cursorLeft", "when": "textInputFocus" },
                 { "key": "backspace", "command": "deleteLeft", "when": "textInputFocus && !editorReadonly" },
-                { "key": "ctrl+k ctrl+x", "command": "editor.action.trimTrailingWhitespace" },
+                { "key": "ctrl+k ctrl+x", "command": "editor.action.formatDocument" },
                 { "key": "ctrl+k ctrl+l", "command": "type", "args": { "text": "λ" } },
                 { "key": "tab", "command": "tab" },
             ]"#,
@@ -485,7 +605,7 @@ mod tests {
 
         d.handle_key(&mut app, ctrl('s'));
 
-        assert!(app.take_save_job().is_none());
+        assert!(save_version(&mut app).is_none());
 
         assert_eq!(app.editor.text().len_chars(), 0);
     }
@@ -500,13 +620,13 @@ mod tests {
 
         d.handle_key(&mut app, ctrl('s'));
 
-        assert!(app.take_save_job().is_some());
+        assert!(save_version(&mut app).is_some());
 
         d.handle_key(&mut app, char_key('b'));
 
         d.handle_key(&mut app, ctrl('s'));
 
-        assert!(app.take_save_job().is_none());
+        assert!(save_version(&mut app).is_none());
 
         app.saved(1, Ok(()));
 
@@ -515,7 +635,7 @@ mod tests {
             "edit after the first save is unsaved"
         );
 
-        assert_eq!(app.take_save_job().map(|job| job.version), Some(2));
+        assert_eq!(save_version(&mut app), Some(2));
     }
 
     #[test]
@@ -556,14 +676,77 @@ mod tests {
 
         assert_eq!(app.editor.text().to_string(), "a");
 
-        d.handle_key(&mut app, ctrl('s'));
+        d.handle_key(&mut app, primary('s'));
 
-        assert!(app.take_save_job().is_some());
+        assert!(save_version(&mut app).is_some());
 
         d.handle_key(&mut app, ctrl('q'));
 
         d.handle_key(&mut app, ctrl('q'));
 
         assert!(app.quit);
+    }
+
+    /// Runs the background effects inline, with `clipboard` standing in for the system one.
+    fn settle(app: &mut App, clipboard: &mut Option<String>) {
+        while !app.effects.is_empty() {
+            for effect in app.take_effects() {
+                match effect {
+                    Effect::Search(request) => app.searched(request.run()),
+                    Effect::Copy(text) => *clipboard = Some(text),
+                    Effect::ReadClipboard => app.clipboard_text(clipboard.clone()),
+                    Effect::Save(_) => {}
+                }
+            }
+        }
+    }
+
+    /// A bracketed paste is one undo step, however many lines it has.
+    #[test]
+    fn bracketed_paste_undoes_at_once() {
+        // An LF file, so the pasted line breaks stay LF on every platform.
+        let mut app = loaded_app("x\n");
+
+        let mut d = Dispatcher::with_defaults();
+
+        app.paste("one\ntwo\nthree ");
+
+        assert_eq!(app.editor.text().to_string(), "one\ntwo\nthree x\n");
+
+        d.handle_key(&mut app, primary('z'));
+
+        assert_eq!(app.editor.text().to_string(), "x\n");
+    }
+
+    /// Ctrl+D twice, copy, End, paste spreads one part per cursor, and undo restores the text.
+    #[test]
+    fn default_keymap_multi_cursor_clipboard() {
+        let mut app = loaded_app("foo\nbar foo\n");
+
+        let mut d = Dispatcher::with_defaults();
+
+        let mut clipboard = None;
+
+        for event in [
+            primary('d'),
+            primary('d'),
+            primary('c'),
+            key(KeyCode::End, KeyModifiers::NONE),
+            primary('v'),
+        ] {
+            d.handle_key(&mut app, event);
+
+            settle(&mut app, &mut clipboard);
+        }
+
+        assert_eq!(clipboard.as_deref(), Some("foo\nfoo"));
+
+        assert_eq!(app.editor.text().to_string(), "foofoo\nbar foofoo\n");
+
+        assert!(!app.busy());
+
+        d.handle_key(&mut app, primary('z'));
+
+        assert_eq!(app.editor.text().to_string(), "foo\nbar foo\n");
     }
 }

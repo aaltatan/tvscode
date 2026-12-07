@@ -1,0 +1,542 @@
+//! A buffer with its selections, viewport and undo history, and the commands that act on them.
+//! Every command works on the whole selection list.
+
+mod edits;
+pub(crate) mod lines;
+mod movement;
+mod select;
+#[cfg(test)]
+mod tests;
+
+use std::mem;
+
+use ropey::Rope;
+
+use crate::buffer::Buffer;
+use crate::change::{Assoc, Change, ChangeSet};
+use crate::language::{self, Language};
+use crate::search::Query;
+use crate::selection::{Range, Selection};
+use crate::text;
+use crate::view::Viewport;
+
+pub use edits::{ClipboardData, title_case};
+pub use lines::CommentMode;
+pub use select::{SearchRequest, SearchResult};
+
+/// VS Code's default `editor.tabSize`.
+const TAB_SIZE: usize = 4;
+
+const READ_ONLY: &str = "Read-only: the file is not valid UTF-8";
+
+/// Cursor states kept for `cursorUndo`, as in VS Code.
+const CURSOR_HISTORY: usize = 50;
+
+/// VS Code's edit operation types, which decide where undo groups split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditKind {
+    Other,
+    TypingOther,
+    TypingFirstSpace,
+    TypingConsecutiveSpace,
+    Enter,
+    DeletingLeft,
+    DeletingRight,
+}
+
+impl EditKind {
+    fn is_typing(self) -> bool {
+        matches!(
+            self,
+            Self::TypingOther | Self::TypingFirstSpace | Self::TypingConsecutiveSpace | Self::Enter
+        )
+    }
+
+    fn normalized(self) -> Self {
+        match self {
+            Self::TypingConsecutiveSpace => Self::TypingFirstSpace,
+            Self::Enter => Self::TypingOther,
+            kind => kind,
+        }
+    }
+
+    /// VS Code's `shouldPushStackElementBetween`. Other edits and Enter always start a group.
+    fn starts_group(prev: Self, next: Self) -> bool {
+        if prev == Self::Other || next == Self::Other || next == Self::Enter {
+            return true;
+        }
+
+        if prev.is_typing() && !next.is_typing() {
+            return true;
+        }
+
+        // `abc |d` stays one group; `abc  |d` splits after the spaces.
+        if prev == Self::TypingFirstSpace {
+            return false;
+        }
+
+        prev.normalized() != next.normalized()
+    }
+}
+
+/// One undo step: the change sets applied, their inverses, and the selections around them.
+#[derive(Clone, Debug)]
+struct Group {
+    id: u64,
+    redo: Vec<ChangeSet>,
+    undo: Vec<ChangeSet>,
+    before: Selection,
+    after: Selection,
+}
+
+/// Box selection in lines and visual columns. The head column may be past a line's end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ColumnState {
+    anchor: (usize, usize),
+    head: (usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub struct Editor {
+    buffer: Buffer,
+    selection: Selection,
+    pub view: Viewport,
+    pub tab_size: usize,
+    pub insert_spaces: bool,
+    language: Language,
+    undo_stack: Vec<Group>,
+    redo_stack: Vec<Group>,
+    last_kind: EditKind,
+    next_group_id: u64,
+    /// ID of the last applied undo group: equal IDs mean equal text.
+    state: u64,
+    saved_state: u64,
+    cursor_undo: Vec<Selection>,
+    cursor_redo: Vec<Selection>,
+    column: Option<ColumnState>,
+    /// Query of the running `Ctrl+D` session.
+    find_session: Option<Query>,
+    expand_stack: Vec<Selection>,
+    /// Positions of closing characters inserted by auto-closing, which typing may overtype.
+    auto_closed: Vec<usize>,
+    request: Option<SearchRequest>,
+}
+
+impl Editor {
+    pub fn new(buffer: Buffer) -> Self {
+        let (insert_spaces, tab_size) =
+            language::detect_indentation(buffer.text()).unwrap_or((true, TAB_SIZE));
+
+        Self {
+            buffer,
+            selection: Selection::single(0),
+            view: Viewport::default(),
+            tab_size,
+            insert_spaces,
+            language: language::PLAINTEXT,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_kind: EditKind::Other,
+            next_group_id: 0,
+            state: 0,
+            saved_state: 0,
+            cursor_undo: Vec::new(),
+            cursor_redo: Vec::new(),
+            column: None,
+            find_session: None,
+            expand_stack: Vec::new(),
+            auto_closed: Vec::new(),
+            request: None,
+        }
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    pub fn text(&self) -> &Rope {
+        self.buffer.text()
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    pub fn set_language(&mut self, language: Language) {
+        self.language = language;
+    }
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// Replaces the selection without recording it for `cursorUndo`.
+    pub fn set_selection(&mut self, selection: Selection) {
+        self.selection = self.clamped(selection);
+    }
+
+    /// Identifies the text state: equal after undoing back to it.
+    pub fn version(&self) -> u64 {
+        self.state
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.state != self.saved_state
+    }
+
+    pub fn mark_saved(&mut self, version: u64) {
+        self.saved_state = version;
+    }
+
+    /// The next edit starts a new undo group. Called on save, so saved text has its own version.
+    pub fn push_undo_stop(&mut self) {
+        self.last_kind = EditKind::Other;
+    }
+
+    /// Line and visual column of the primary cursor.
+    pub fn cursor_position(&self) -> (usize, usize) {
+        let head = self.selection.primary().head;
+
+        let line = self.text().char_to_line(head);
+
+        (line, self.visual_col(head))
+    }
+
+    pub fn scroll_to_cursor(&mut self) {
+        let (line, col) = self.cursor_position();
+
+        self.view.scroll_to(line, col);
+    }
+
+    pub fn undo(&mut self) -> Result<(), String> {
+        let Some(group) = self.undo_stack.pop() else {
+            return Ok(());
+        };
+
+        for changes in group.undo.iter().rev() {
+            self.buffer.apply(changes);
+        }
+
+        self.state = self.undo_stack.last().map_or(0, |g| g.id);
+
+        self.after_history_step(group.before.clone());
+
+        self.redo_stack.push(group);
+
+        Ok(())
+    }
+
+    pub fn redo(&mut self) -> Result<(), String> {
+        let Some(group) = self.redo_stack.pop() else {
+            return Ok(());
+        };
+
+        for changes in &group.redo {
+            self.buffer.apply(changes);
+        }
+
+        self.state = group.id;
+
+        self.after_history_step(group.after.clone());
+
+        self.undo_stack.push(group);
+
+        Ok(())
+    }
+
+    fn after_history_step(&mut self, selection: Selection) {
+        self.selection = self.clamped(selection);
+
+        self.last_kind = EditKind::Other;
+
+        self.clear_transient();
+
+        self.auto_closed.clear();
+
+        self.cursor_undo.clear();
+
+        self.cursor_redo.clear();
+    }
+
+    /// A selection change that is not an edit: recorded for `cursorUndo`, ends undo grouping.
+    pub(crate) fn select(&mut self, selection: Selection) {
+        let selection = self.clamped(selection);
+
+        if selection != self.selection {
+            let previous = mem::replace(&mut self.selection, selection);
+
+            self.cursor_undo.push(previous);
+
+            if self.cursor_undo.len() > CURSOR_HISTORY {
+                self.cursor_undo.remove(0);
+            }
+
+            self.cursor_redo.clear();
+        }
+
+        self.last_kind = EditKind::Other;
+
+        self.auto_closed.clear();
+
+        self.clear_transient();
+    }
+
+    /// Drops state that only lives while the user repeats one kind of command.
+    fn clear_transient(&mut self) {
+        self.column = None;
+
+        self.find_session = None;
+
+        self.expand_stack.clear();
+    }
+
+    fn clamped(&self, selection: Selection) -> Selection {
+        let len = self.text().len_chars();
+
+        if selection.ranges().iter().all(|r| r.end() <= len) {
+            return selection;
+        }
+
+        let ranges = selection
+            .ranges()
+            .iter()
+            .map(|r| Range {
+                anchor: r.anchor.min(len),
+                head: r.head.min(len),
+                goal: r.goal,
+            })
+            .collect();
+
+        Selection::new(ranges, selection.primary_index())
+    }
+
+    /// Applies `changes` as one edit. `after` builds the new selection from the applied change set.
+    fn transact(
+        &mut self,
+        kind: EditKind,
+        changes: Vec<Change>,
+        after: impl FnOnce(&Self, &ChangeSet) -> Selection,
+    ) -> Result<(), String> {
+        if self.buffer.read_only() {
+            return Err(READ_ONLY.into());
+        }
+
+        let changes = ChangeSet::new(changes);
+
+        if changes.is_empty() {
+            return Ok(());
+        }
+
+        let inverse = changes.inverse(self.text());
+
+        let before = self.selection.clone();
+
+        self.buffer.apply(&changes);
+
+        let selection = after(self, &changes);
+
+        let selection = self.clamped(selection);
+
+        self.auto_closed = self
+            .auto_closed
+            .iter()
+            .map(|&p| changes.map(p, Assoc::After))
+            .collect();
+
+        self.redo_stack.clear();
+
+        match self.undo_stack.last_mut() {
+            Some(group) if !EditKind::starts_group(self.last_kind, kind) => {
+                group.redo.push(changes);
+
+                group.undo.push(inverse);
+
+                group.after = selection.clone();
+            }
+            _ => {
+                self.next_group_id += 1;
+
+                self.undo_stack.push(Group {
+                    id: self.next_group_id,
+                    redo: vec![changes],
+                    undo: vec![inverse],
+                    before,
+                    after: selection.clone(),
+                });
+            }
+        }
+
+        self.state = self.next_group_id_of_top();
+
+        self.last_kind = kind;
+
+        self.selection = selection;
+
+        self.clear_transient();
+
+        self.cursor_undo.clear();
+
+        self.cursor_redo.clear();
+
+        Ok(())
+    }
+
+    fn next_group_id_of_top(&self) -> u64 {
+        self.undo_stack.last().map_or(0, |g| g.id)
+    }
+
+    /// Replaces each range with a change. The new selection is placed by offsets into the
+    /// inserted text, `(anchor, head)`, or at its end when `None`.
+    fn replace_each(
+        &mut self,
+        kind: EditKind,
+        f: impl Fn(&Self, &Range) -> (Change, Option<(usize, usize)>),
+    ) -> Result<(), String> {
+        let items: Vec<(Change, Option<(usize, usize)>)> =
+            self.selection.ranges().iter().map(|r| f(self, r)).collect();
+
+        // Changes follow the sorted ranges, so a running delta gives each one's new start.
+        let mut delta = 0isize;
+
+        let mut ranges = Vec::with_capacity(items.len());
+
+        for (change, rel) in &items {
+            let start = (change.start as isize + delta).max(0) as usize;
+
+            let inserted = change.text.chars().count();
+
+            ranges.push(match rel {
+                Some((a, h)) => Range::new(start + a, start + h),
+                None => Range::cursor(start + inserted),
+            });
+
+            delta += inserted as isize - (change.end - change.start) as isize;
+        }
+
+        let selection = Selection::new(ranges, self.selection.primary_index());
+
+        self.transact(kind, items.into_iter().map(|(c, _)| c).collect(), |_, _| {
+            selection
+        })
+    }
+
+    /// Maps the selection through `changes`. A non-empty range keeps its start before text
+    /// inserted exactly there, so indenting a selected block keeps it selected.
+    fn mapped_selection(&self, changes: &ChangeSet) -> Selection {
+        let map_range = |r: &Range| {
+            let start_assoc = if r.is_empty() {
+                Assoc::After
+            } else {
+                Assoc::Before
+            };
+
+            let start = changes.map(r.start(), start_assoc);
+
+            let end = changes.map(r.end(), Assoc::After);
+
+            if r.head < r.anchor {
+                Range::new(end, start)
+            } else {
+                Range::new(start, end)
+            }
+        };
+
+        Selection::new(
+            self.selection.ranges().iter().map(map_range).collect(),
+            self.selection.primary_index(),
+        )
+    }
+
+    fn line_of(&self, pos: usize) -> usize {
+        self.text().char_to_line(pos)
+    }
+
+    fn line_start(&self, line: usize) -> usize {
+        self.text().line_to_char(line)
+    }
+
+    fn line_end(&self, line: usize) -> usize {
+        text::line_end(self.text(), line)
+    }
+
+    fn content(&self, line: usize) -> String {
+        text::line_string(self.text(), line).into_owned()
+    }
+
+    fn last_line(&self) -> usize {
+        self.text().len_lines() - 1
+    }
+
+    fn eol(&self) -> &'static str {
+        self.buffer.line_ending().as_str()
+    }
+
+    fn visual_col(&self, pos: usize) -> usize {
+        let line = self.line_of(pos);
+
+        text::visual_col(
+            &text::line_string(self.text(), line),
+            pos - self.line_start(line),
+            self.tab_size,
+        )
+    }
+
+    /// One level of indentation: a tab, or `tab_size` spaces.
+    fn indent_unit(&self) -> String {
+        if self.insert_spaces {
+            " ".repeat(self.tab_size)
+        } else {
+            "\t".into()
+        }
+    }
+
+    /// Line ranges covered by the selections, inclusive, merged where they share a line.
+    /// A selection ending at the start of a line does not cover that line, as in VS Code.
+    fn line_blocks(&self) -> Vec<(usize, usize)> {
+        self.blocks(false)
+    }
+
+    /// Like `line_blocks`, also merging blocks on consecutive lines (for moving lines).
+    fn touching_line_blocks(&self) -> Vec<(usize, usize)> {
+        self.blocks(true)
+    }
+
+    fn blocks(&self, merge_touching: bool) -> Vec<(usize, usize)> {
+        let reach = usize::from(merge_touching);
+
+        let mut blocks: Vec<(usize, usize)> = Vec::new();
+
+        for r in self.selection.ranges() {
+            let first = self.line_of(r.start());
+
+            let mut last = self.line_of(r.end());
+
+            if !r.is_empty() && last > first && r.end() == self.line_start(last) {
+                last -= 1;
+            }
+
+            match blocks.last_mut() {
+                Some(block) if first <= block.1 + reach => block.1 = block.1.max(last),
+                _ => blocks.push((first, last)),
+            }
+        }
+
+        blocks
+    }
+
+    /// Takes the search a command asked for, to run off the UI thread.
+    pub fn take_search(&mut self) -> Option<SearchRequest> {
+        self.request.take()
+    }
+}
+
+/// Converts `\r\n` and `\r` to `\n`, then `\n` to `eol`.
+fn normalize_eol(text: &str, eol: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+
+    if eol == "\n" {
+        text
+    } else {
+        text.replace('\n', eol)
+    }
+}

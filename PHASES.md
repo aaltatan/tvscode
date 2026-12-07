@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 2**
+**Current phase: 3**
 
 ---
 
@@ -74,19 +74,19 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** the editing experience of VS Code, driven by the backlog from Phase 2.
 
-- [ ] Undo and redo with transaction grouping, selections restored
-- [ ] Word, line and document movement and selection (`Ctrl+Left/Right`, `Shift` variants, `Ctrl+Home/End`)
-- [ ] Multi-cursor: add above and below, add next match (`Ctrl+D`), select all matches (`Ctrl+Shift+L`), skip match, cursor undo (`Ctrl+U`), cursors at line ends (`Shift+Alt+I`)
-- [ ] Column (box) selection
-- [ ] Line operations: move up and down, copy up and down, delete line, insert line above and below, join lines
-- [ ] Select line (`Ctrl+L`), expand and shrink selection
-- [ ] Indent, outdent, auto-indent on enter, tabs or spaces with detection
-- [ ] Auto-closing and auto-surrounding pairs, type-over closing characters
-- [ ] Toggle line comment and block comment (per-language comment tokens)
-- [ ] Clipboard: cut, copy, paste, including VS Code's multi-cursor paste rules and whole-line copy with empty selection
-- [ ] System clipboard integration (OSC 52 plus native fallback)
-- [ ] Bracketed paste as a single transaction
-- [ ] Transform case, trim trailing whitespace, sort lines
+- [x] Undo and redo with transaction grouping, selections restored
+- [x] Word, line and document movement and selection (`Ctrl+Left/Right`, `Shift` variants, `Ctrl+Home/End`)
+- [x] Multi-cursor: add above and below, add next match (`Ctrl+D`), select all matches (`Ctrl+Shift+L`), skip match, cursor undo (`Ctrl+U`), cursors at line ends (`Shift+Alt+I`)
+- [x] Column (box) selection
+- [x] Line operations: move up and down, copy up and down, delete line, insert line above and below, join lines
+- [x] Select line (`Ctrl+L`), expand and shrink selection
+- [x] Indent, outdent, auto-indent on enter, tabs or spaces with detection
+- [x] Auto-closing and auto-surrounding pairs, type-over closing characters
+- [x] Toggle line comment and block comment (per-language comment tokens)
+- [x] Clipboard: cut, copy, paste, including VS Code's multi-cursor paste rules and whole-line copy with empty selection
+- [x] System clipboard integration (OSC 52 plus native fallback)
+- [x] Bracketed paste as a single transaction
+- [x] Transform case, trim trailing whitespace, sort lines
 
 **Done when:**
 - Behaviour matches VS Code for each command, checked against a written test table of before and after states.

@@ -1,6 +1,7 @@
 //! Terminal front end: input decoding, layout, rendering and the event loop.
 
 pub mod app;
+pub mod clipboard;
 pub mod grid;
 pub mod input;
 pub mod render;
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{self, SetCursorStyle};
 use crossterm::event::{
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
 
@@ -43,6 +45,7 @@ impl TerminalGuard {
         execute!(
             stdout,
             terminal::EnterAlternateScreen,
+            EnableBracketedPaste,
             SetCursorStyle::SteadyBar
         )?;
 
@@ -80,6 +83,7 @@ pub fn restore_terminal() {
     let _ = execute!(
         stdout,
         SetCursorStyle::DefaultUserShape,
+        DisableBracketedPaste,
         cursor::Show,
         terminal::LeaveAlternateScreen
     );

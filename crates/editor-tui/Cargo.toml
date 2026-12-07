@@ -17,6 +17,7 @@ harness = false
 workspace = true
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false }
 crossterm = "0.29.0"
 editor-core = { version = "0.1.0", path = "../editor-core" }
 serde_json = "1.0.157"

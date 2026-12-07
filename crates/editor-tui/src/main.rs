@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Sender};
@@ -7,7 +9,8 @@ use crossterm::event::{self, Event};
 use crossterm::terminal;
 use editor_core::Buffer;
 use editor_tui::TerminalGuard;
-use editor_tui::app::{App, Dispatcher, Msg, SaveJob};
+use editor_tui::app::{App, Dispatcher, Effect, Msg, SaveJob};
+use editor_tui::clipboard::{Clipboard, osc52};
 use editor_tui::grid::Screen;
 use editor_tui::input::Keyboard;
 use editor_tui::render;
@@ -113,6 +116,15 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
 
     let mut stdout = io::stdout();
 
+    let clipboard_tx = tx.clone();
+
+    let clipboard = Clipboard::spawn(move |text| {
+        let _ = clipboard_tx.send(Msg::ClipboardText(text));
+    });
+
+    // Key and paste events that arrived while a search or clipboard read was running.
+    let mut waiting: VecDeque<Event> = VecDeque::new();
+
     loop {
         render::draw(&mut app, &mut screen, &mut stdout)?;
 
@@ -124,15 +136,31 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
         for msg in std::iter::once(first).chain(rx.try_iter()) {
             match msg {
                 Msg::Input(Err(e)) => return Err(e),
-                Msg::Input(Ok(Event::Key(key))) => dispatcher.handle_key(&mut app, key),
+                Msg::Input(Ok(event @ (Event::Key(_) | Event::Paste(_)))) => {
+                    waiting.push_back(event);
+                }
                 Msg::Input(Ok(Event::Resize(width, height))) => screen.resize(width, height),
                 Msg::Input(Ok(_)) => {}
                 Msg::Loaded(result) => app.loaded(result),
                 Msg::Saved { version, result } => app.saved(version, result),
+                Msg::Searched(result) => app.searched(result),
+                Msg::ClipboardText(text) => app.clipboard_text(text),
             }
 
-            if let Some(job) = app.take_save_job() {
-                spawn_save(job, tx.clone());
+            start_effects(&mut app, &tx, &clipboard, &mut stdout)?;
+
+            while !app.busy() {
+                let Some(event) = waiting.pop_front() else {
+                    break;
+                };
+
+                match event {
+                    Event::Key(key) => dispatcher.handle_key(&mut app, key),
+                    Event::Paste(text) => app.paste(&text),
+                    _ => {}
+                }
+
+                start_effects(&mut app, &tx, &clipboard, &mut stdout)?;
             }
 
             if app.quit {
@@ -140,6 +168,36 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
             }
         }
     }
+}
+
+fn start_effects(
+    app: &mut App,
+    tx: &Sender<Msg>,
+    clipboard: &Clipboard,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    for effect in app.take_effects() {
+        match effect {
+            Effect::Save(job) => spawn_save(job, tx.clone()),
+            Effect::Search(request) => {
+                let tx = tx.clone();
+
+                thread::spawn(move || tx.send(Msg::Searched(request.run())));
+            }
+            Effect::Copy(text) => {
+                if let Some(osc) = osc52(&text) {
+                    stdout.write_all(osc.as_bytes())?;
+
+                    stdout.flush()?;
+                }
+
+                clipboard.set(text);
+            }
+            Effect::ReadClipboard => clipboard.get(),
+        }
+    }
+
+    Ok(())
 }
 
 fn spawn_input(tx: Sender<Msg>) {

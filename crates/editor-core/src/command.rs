@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::editor::{Command, Editor};
+use crate::editor::Editor;
+use crate::editor::{CommentMode, title_case};
 
 /// Runs a command on the context `C` with optional JSON arguments. An error is shown to the user.
 pub type Handler<C> = Box<dyn Fn(&mut C, Option<&Value>) -> Result<(), String>>;
@@ -44,47 +45,159 @@ impl<C> Registry<C> {
     }
 }
 
-/// Registers the editor commands, reaching the editor inside `C` through `editor`.
-pub fn register_editor_commands<C: 'static>(
-    registry: &mut Registry<C>,
-    editor: fn(&mut C) -> &mut Editor,
-) {
-    let simple: [(&'static str, Command); 18] = [
-        ("cursorLeft", Command::CursorLeft { select: false }),
-        ("cursorLeftSelect", Command::CursorLeft { select: true }),
-        ("cursorRight", Command::CursorRight { select: false }),
-        ("cursorRightSelect", Command::CursorRight { select: true }),
-        ("cursorUp", Command::CursorUp { select: false }),
-        ("cursorUpSelect", Command::CursorUp { select: true }),
-        ("cursorDown", Command::CursorDown { select: false }),
-        ("cursorDownSelect", Command::CursorDown { select: true }),
-        ("cursorHome", Command::CursorHome { select: false }),
-        ("cursorHomeSelect", Command::CursorHome { select: true }),
-        ("cursorEnd", Command::CursorEnd { select: false }),
-        ("cursorEndSelect", Command::CursorEnd { select: true }),
-        ("cursorPageUp", Command::CursorPageUp { select: false }),
-        ("cursorPageUpSelect", Command::CursorPageUp { select: true }),
-        ("cursorPageDown", Command::CursorPageDown { select: false }),
-        (
-            "cursorPageDownSelect",
-            Command::CursorPageDown { select: true },
-        ),
-        ("deleteLeft", Command::DeleteLeft),
-        ("deleteRight", Command::DeleteRight),
-    ];
+type EditorFn = fn(&mut Editor, Option<&Value>) -> Result<(), String>;
 
-    for (id, command) in simple {
-        registry.register(id, move |ctx, _| editor(ctx).execute(&command));
-    }
-
-    registry.register("type", move |ctx, args| {
+/// Editor commands by VS Code command ID.
+#[allow(clippy::unit_arg)]
+pub const EDITOR_COMMANDS: &[(&str, EditorFn)] = &[
+    ("cursorLeft", |e, _| ok(e.cursor_left(false))),
+    ("cursorLeftSelect", |e, _| ok(e.cursor_left(true))),
+    ("cursorRight", |e, _| ok(e.cursor_right(false))),
+    ("cursorRightSelect", |e, _| ok(e.cursor_right(true))),
+    ("cursorUp", |e, _| ok(e.cursor_up(false))),
+    ("cursorUpSelect", |e, _| ok(e.cursor_up(true))),
+    ("cursorDown", |e, _| ok(e.cursor_down(false))),
+    ("cursorDownSelect", |e, _| ok(e.cursor_down(true))),
+    ("cursorHome", |e, _| ok(e.cursor_home(false))),
+    ("cursorHomeSelect", |e, _| ok(e.cursor_home(true))),
+    ("cursorEnd", |e, _| ok(e.cursor_end(false))),
+    ("cursorEndSelect", |e, _| ok(e.cursor_end(true))),
+    ("cursorPageUp", |e, _| ok(e.cursor_page_up(false))),
+    ("cursorPageUpSelect", |e, _| ok(e.cursor_page_up(true))),
+    ("cursorPageDown", |e, _| ok(e.cursor_page_down(false))),
+    ("cursorPageDownSelect", |e, _| ok(e.cursor_page_down(true))),
+    ("cursorTop", |e, _| ok(e.cursor_top(false))),
+    ("cursorTopSelect", |e, _| ok(e.cursor_top(true))),
+    ("cursorBottom", |e, _| ok(e.cursor_bottom(false))),
+    ("cursorBottomSelect", |e, _| ok(e.cursor_bottom(true))),
+    ("cursorWordLeft", |e, _| ok(e.cursor_word_left(false))),
+    ("cursorWordLeftSelect", |e, _| ok(e.cursor_word_left(true))),
+    ("cursorWordEndRight", |e, _| {
+        ok(e.cursor_word_end_right(false))
+    }),
+    ("cursorWordEndRightSelect", |e, _| {
+        ok(e.cursor_word_end_right(true))
+    }),
+    ("cursorColumnSelectLeft", |e, _| ok(e.column_select(0, -1))),
+    ("cursorColumnSelectRight", |e, _| ok(e.column_select(0, 1))),
+    ("cursorColumnSelectUp", |e, _| ok(e.column_select(-1, 0))),
+    ("cursorColumnSelectDown", |e, _| ok(e.column_select(1, 0))),
+    ("cursorColumnSelectPageUp", |e, _| {
+        ok(e.column_select_page(false))
+    }),
+    ("cursorColumnSelectPageDown", |e, _| {
+        ok(e.column_select_page(true))
+    }),
+    ("cursorUndo", |e, _| ok(e.cursor_undo())),
+    ("cursorRedo", |e, _| ok(e.cursor_redo())),
+    ("undo", |e, _| e.undo()),
+    ("redo", |e, _| e.redo()),
+    ("type", |e, args| {
         let text = args
             .and_then(|a| a.get("text"))
             .and_then(Value::as_str)
             .ok_or("type needs a {\"text\": ...} argument")?;
 
-        editor(ctx).execute(&Command::Type(text.to_string()))
-    });
+        e.type_text(text)
+    }),
+    ("deleteLeft", |e, _| e.delete_left()),
+    ("deleteRight", |e, _| e.delete_right()),
+    ("deleteWordLeft", |e, _| e.delete_word_left()),
+    ("deleteWordRight", |e, _| e.delete_word_right()),
+    ("tab", |e, _| e.tab()),
+    ("outdent", |e, _| e.outdent_lines()),
+    ("editor.action.indentLines", |e, _| e.indent_lines()),
+    ("editor.action.outdentLines", |e, _| e.outdent_lines()),
+    ("editor.action.commentLine", |e, _| {
+        e.line_comment(CommentMode::Toggle)
+    }),
+    ("editor.action.addCommentLine", |e, _| {
+        e.line_comment(CommentMode::Add)
+    }),
+    ("editor.action.removeCommentLine", |e, _| {
+        e.line_comment(CommentMode::Remove)
+    }),
+    ("editor.action.blockComment", |e, _| e.block_comment()),
+    ("editor.action.moveLinesUpAction", |e, _| {
+        e.move_lines(false)
+    }),
+    ("editor.action.moveLinesDownAction", |e, _| {
+        e.move_lines(true)
+    }),
+    ("editor.action.copyLinesUpAction", |e, _| {
+        e.copy_lines(false)
+    }),
+    ("editor.action.copyLinesDownAction", |e, _| {
+        e.copy_lines(true)
+    }),
+    ("editor.action.deleteLines", |e, _| e.delete_lines()),
+    ("editor.action.insertLineBefore", |e, _| {
+        e.insert_line(false)
+    }),
+    ("editor.action.insertLineAfter", |e, _| e.insert_line(true)),
+    ("editor.action.joinLines", |e, _| e.join_lines()),
+    ("editor.action.trimTrailingWhitespace", |e, _| {
+        e.trim_trailing_whitespace()
+    }),
+    ("editor.action.sortLinesAscending", |e, _| {
+        e.sort_lines(false)
+    }),
+    ("editor.action.sortLinesDescending", |e, _| {
+        e.sort_lines(true)
+    }),
+    ("editor.action.transformToUppercase", |e, _| {
+        e.transform_case(|s| s.to_uppercase())
+    }),
+    ("editor.action.transformToLowercase", |e, _| {
+        e.transform_case(|s| s.to_lowercase())
+    }),
+    ("editor.action.transformToTitlecase", |e, _| {
+        e.transform_case(title_case)
+    }),
+    ("editor.action.insertCursorAbove", |e, _| {
+        ok(e.insert_cursor(false))
+    }),
+    ("editor.action.insertCursorBelow", |e, _| {
+        ok(e.insert_cursor(true))
+    }),
+    (
+        "editor.action.insertCursorAtEndOfEachLineSelected",
+        |e, _| ok(e.cursors_at_line_ends()),
+    ),
+    ("editor.action.addSelectionToNextFindMatch", |e, _| {
+        ok(e.add_next_match())
+    }),
+    ("editor.action.moveSelectionToNextFindMatch", |e, _| {
+        ok(e.move_to_next_match())
+    }),
+    ("editor.action.selectHighlights", |e, _| {
+        ok(e.select_all_matches())
+    }),
+    ("expandLineSelection", |e, _| ok(e.select_line())),
+    ("editor.action.smartSelect.expand", |e, _| {
+        ok(e.expand_selection())
+    }),
+    ("editor.action.smartSelect.shrink", |e, _| {
+        ok(e.shrink_selection())
+    }),
+    ("removeSecondaryCursors", |e, _| {
+        ok(e.remove_secondary_cursors())
+    }),
+    ("cancelSelection", |e, _| ok(e.cancel_selection())),
+];
+
+fn ok(_: ()) -> Result<(), String> {
+    Ok(())
+}
+
+/// Registers the editor commands, reaching the editor inside `C` through `editor`.
+pub fn register_editor_commands<C: 'static>(
+    registry: &mut Registry<C>,
+    editor: fn(&mut C) -> &mut Editor,
+) {
+    for &(id, run) in EDITOR_COMMANDS {
+        registry.register(id, move |ctx, args| run(editor(ctx), args));
+    }
 }
 
 #[cfg(test)]

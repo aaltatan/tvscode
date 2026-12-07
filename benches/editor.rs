@@ -103,6 +103,27 @@ fn edit_latency(c: &mut Criterion) {
             render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
         })
     });
+
+    // The same keystroke with a cursor on each of 1,000 lines.
+    let mut app = app_with(&LINE.repeat(1000));
+
+    let cursors = (0..1000)
+        .map(|line| Range::cursor(app.editor.text().line_to_char(line) + 10))
+        .collect();
+
+    app.editor.set_selection(Selection::new(cursors, 0));
+
+    render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+    c.bench_function("edit/keystroke_1000_cursors", |b| {
+        b.iter(|| {
+            dispatcher.handle_key(&mut app, keys[i % 2]);
+
+            i += 1;
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+        })
+    });
 }
 
 fn large_file(c: &mut Criterion) {

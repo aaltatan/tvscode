@@ -9,10 +9,13 @@ pub mod editor;
 pub mod jsonc;
 pub mod keybinding;
 pub mod keys;
+pub mod language;
+pub mod search;
 pub mod selection;
 pub mod text;
 pub mod view;
 pub mod when;
+pub mod words;
 
 #[cfg(test)]
 mod markers;
@@ -21,7 +24,7 @@ pub use buffer::{Buffer, LineEnding};
 pub use change::{Assoc, Change, ChangeSet};
 pub use command::Registry;
 pub use context::ContextKeys;
-pub use editor::{Command, Editor};
+pub use editor::{ClipboardData, Editor, SearchRequest, SearchResult};
 pub use keybinding::{Keymap, Resolution, Rule};
 pub use keys::KeyCombo;
 pub use selection::{Range, Selection};
