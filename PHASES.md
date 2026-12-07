@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 1**
+**Current phase: 2**
 
 ---
 
@@ -28,18 +28,18 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** open a file, move around it and type, with the final data model in place.
 
-- [ ] Rope buffer wrapper over `ropey`: load, insert, delete, line and offset conversion
-- [ ] Encoding and line ending detection (UTF-8, LF and CRLF), preserved on save
-- [ ] Selection model: sorted list of ranges with anchor and head, merge on overlap
-- [ ] Edit transactions that apply to all selections and map selections through the edit
-- [ ] Viewport: vertical and horizontal scrolling, cursor kept in view
-- [ ] Grapheme and wide-character aware column handling, tab rendering
-- [ ] Cell grid renderer with frame diffing and one buffered write per frame
-- [ ] Synchronized output, truecolor, cursor shape
-- [ ] Line number gutter
-- [ ] Basic input (hard-coded for now): character insert, backspace, delete, enter, arrows, home, end, page up and down
-- [ ] Open file from command line argument, save
-- [ ] Background file loading so first paint does not wait on a large file
+- [x] Rope buffer wrapper over `ropey`: load, insert, delete, line and offset conversion
+- [x] Encoding and line ending detection (UTF-8, LF and CRLF), preserved on save
+- [x] Selection model: sorted list of ranges with anchor and head, merge on overlap
+- [x] Edit transactions that apply to all selections and map selections through the edit
+- [x] Viewport: vertical and horizontal scrolling, cursor kept in view
+- [x] Grapheme and wide-character aware column handling, tab rendering
+- [x] Cell grid renderer with frame diffing and one buffered write per frame
+- [x] Synchronized output, truecolor, cursor shape
+- [x] Line number gutter
+- [x] Basic input (hard-coded for now): character insert, backspace, delete, enter, arrows, home, end, page up and down
+- [x] Open file from command line argument, save
+- [x] Background file loading so first paint does not wait on a large file
 
 **Done when:**
 - A 1 GB file opens and scrolls within budget.
@@ -52,16 +52,16 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** replace the hard-coded input with VS Code's command and keybinding model.
 
-- [ ] Command registry: ID, handler, optional arguments
-- [ ] Context key store and `when` clause parser and evaluator (`&&`, `||`, `!`, `==`, `!=`, `=~`, parentheses)
-- [ ] Keybinding resolver: chords, `when` clauses, negative bindings, user rules over defaults, last match wins
-- [ ] Parser for VS Code's `keybindings.json` format (JSON with comments)
-- [ ] Default keymaps per platform under `assets/keybindings/`, derived from Code-OSS
-- [ ] Input decoding with the Kitty keyboard protocol, win32 input mode on Windows Terminal, legacy fallback
-- [ ] Capability detection at startup, with a list of bindings unavailable in the current terminal
-- [ ] Chord pending state shown in the status line
-- [ ] Phase 1 actions re-registered as commands with VS Code IDs
-- [ ] Tool that reports default keybindings whose commands are not implemented yet
+- [x] Command registry: ID, handler, optional arguments
+- [x] Context key store and `when` clause parser and evaluator (`&&`, `||`, `!`, `==`, `!=`, `=~`, parentheses)
+- [x] Keybinding resolver: chords, `when` clauses, negative bindings, user rules over defaults, last match wins
+- [x] Parser for VS Code's `keybindings.json` format (JSON with comments)
+- [x] Default keymaps per platform under `assets/keybindings/`, derived from Code-OSS
+- [x] Input decoding with the Kitty keyboard protocol, win32 input mode on Windows Terminal, legacy fallback
+- [x] Capability detection at startup, with a list of bindings unavailable in the current terminal
+- [x] Chord pending state shown in the status line
+- [x] Phase 1 actions re-registered as commands with VS Code IDs
+- [x] Tool that reports default keybindings whose commands are not implemented yet
 
 **Done when:**
 - No key is handled outside the resolver.

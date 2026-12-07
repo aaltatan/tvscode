@@ -1,0 +1,5 @@
+// tvscode additions on top of VS Code's defaults. User keybindings.json can override these.
+[
+  // VS Code quits with Alt+F4 or Cmd+Q, which a terminal app never receives.
+  { "key": "ctrl+q", "command": "workbench.action.quit" }
+]
