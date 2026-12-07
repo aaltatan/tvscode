@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 0**
+**Current phase: 1**
 
 ---
 
@@ -17,8 +17,8 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 - [x] CI running format, lint, tests on Linux, macOS, Windows
 - [x] `criterion` benchmark harness with placeholder benches for startup, edit latency, large-file open
 - [x] Script that generates test files (1 KB, 10 MB, 1 GB, one very long single line)
-- [ ] Binary that enters the alternate screen, draws a blank frame, exits cleanly on `Ctrl+Q`
-- [ ] Terminal state restored on exit and on panic
+- [x] Binary that enters the alternate screen, draws a blank frame, exits cleanly on `Ctrl+Q`
+- [x] Terminal state restored on exit and on panic
 
 **Done when:** CI is green on three platforms and the benchmark command produces numbers.
 
