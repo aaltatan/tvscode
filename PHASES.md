@@ -14,7 +14,7 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 - [x] Cargo workspace with `crates/editor-core` and `crates/editor-tui`
 - [x] `rustfmt` and `clippy` configured, warnings denied in CI
-- [ ] CI running format, lint, tests on Linux, macOS, Windows
+- [x] CI running format, lint, tests on Linux, macOS, Windows
 - [x] `criterion` benchmark harness with placeholder benches for startup, edit latency, large-file open
 - [x] Script that generates test files (1 KB, 10 MB, 1 GB, one very long single line)
 - [ ] Binary that enters the alternate screen, draws a blank frame, exits cleanly on `Ctrl+Q`
