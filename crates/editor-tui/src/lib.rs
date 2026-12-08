@@ -2,9 +2,16 @@
 
 pub mod app;
 pub mod clipboard;
+mod commands;
+pub mod explorer;
 pub mod grid;
 pub mod input;
+pub mod layout;
+pub mod quick_input;
 pub mod render;
+pub mod tabs;
+pub mod watch;
+mod workbench;
 
 use std::io;
 use std::panic;

@@ -578,3 +578,70 @@ fn thousand_cursors() {
 
     assert_eq!(editor.selection().ranges().len(), 1000);
 }
+
+/// Two views of one buffer: each keeps its own cursors, and edits in one move the other's.
+#[test]
+fn views_share_the_buffer() {
+    let mut editor = editor_from(language::PLAINTEXT, "ab|c");
+
+    let first = editor.view_id();
+
+    let second = editor.add_view();
+
+    assert!(editor.activate_view(second));
+
+    step(&mut editor, "cursorHome");
+
+    assert!(editor.activate_view(first));
+
+    assert_eq!(render(&editor), "ab|c");
+
+    step(&mut editor, "type:xy");
+
+    assert!(editor.activate_view(second));
+
+    assert_eq!(render(&editor), "|abxyc");
+
+    step(&mut editor, "type:>");
+
+    assert!(editor.activate_view(first));
+
+    assert_eq!(render(&editor), ">abxy|c");
+
+    editor.remove_view(first);
+
+    assert_eq!(editor.view_id(), second);
+
+    assert_eq!(editor.view_count(), 1);
+
+    assert!(!editor.activate_view(first));
+}
+
+/// A reload applies the disk's text as one undoable edit and counts as saved.
+#[test]
+fn reload_is_an_undoable_edit() {
+    let mut editor = editor_from(language::PLAINTEXT, "one\ntw|o\n");
+
+    let new = Buffer::from_text("one\nTWO\nthree\n");
+
+    let change = crate::change::diff(editor.text(), new.text());
+
+    assert!(editor.reload(new, change, editor.version()));
+
+    assert_eq!(editor.text().to_string(), "one\nTWO\nthree\n");
+
+    assert!(!editor.is_dirty());
+
+    step(&mut editor, "undo");
+
+    assert_eq!(render(&editor), "one\ntw|o\n");
+
+    assert!(editor.is_dirty());
+
+    // A reload computed for an older version is dropped.
+    let stale = Buffer::from_text("x");
+
+    assert!(!editor.reload(stale, None, editor.version() + 100));
+
+    assert_eq!(editor.text().to_string(), "one\ntwo\n");
+}

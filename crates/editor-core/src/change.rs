@@ -134,6 +134,38 @@ impl ChangeSet {
     }
 }
 
+/// The one change that turns `old` into `new`: everything between their common prefix and
+/// suffix. `None` when they are equal. Reads both texts, so run it off the UI thread.
+pub fn diff(old: &Rope, new: &Rope) -> Option<Change> {
+    let prefix = old
+        .chars()
+        .zip(new.chars())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    if prefix == old.len_chars() && prefix == new.len_chars() {
+        return None;
+    }
+
+    let max_suffix = (old.len_chars() - prefix).min(new.len_chars() - prefix);
+
+    let mut a = old.chars_at(old.len_chars());
+
+    let mut b = new.chars_at(new.len_chars());
+
+    let mut suffix = 0;
+
+    while suffix < max_suffix && a.prev().is_some_and(|c| Some(c) == b.prev()) {
+        suffix += 1;
+    }
+
+    Some(Change {
+        start: prefix,
+        end: old.len_chars() - suffix,
+        text: new.slice(prefix..new.len_chars() - suffix).to_string(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -280,7 +312,18 @@ mod tests {
 
             set.inverse(&Rope::from_str(&text)).apply(&mut rope);
 
-            prop_assert_eq!(rope.to_string(), text);
+            prop_assert_eq!(rope.to_string(), text.clone());
+
+            // diff finds one change that rebuilds the edited text from the original.
+            let edited = Rope::from_str(&expected);
+
+            let mut rebuilt = Rope::from_str(&text);
+
+            if let Some(change) = diff(&rebuilt, &edited) {
+                ChangeSet::new(vec![change]).apply(&mut rebuilt);
+            }
+
+            prop_assert_eq!(rebuilt.to_string(), expected);
         }
 
         #[test]

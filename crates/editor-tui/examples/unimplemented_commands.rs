@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use editor_core::keybinding::parse_rules;
-use editor_tui::app::registry;
+use editor_tui::app::Dispatcher;
 
 const KEYMAPS: [(&str, &str); 4] = [
     (
@@ -28,7 +28,9 @@ const KEYMAPS: [(&str, &str); 4] = [
 ];
 
 fn main() {
-    let registry = registry();
+    let dispatcher = Dispatcher::with_defaults();
+
+    let registry = dispatcher.registry();
 
     // command -> platform -> keys
     let mut missing: BTreeMap<String, BTreeMap<&str, Vec<String>>> = BTreeMap::new();

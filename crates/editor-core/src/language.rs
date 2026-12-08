@@ -17,6 +17,34 @@ pub struct Language {
     pub quotes: &'static str,
 }
 
+impl Language {
+    /// The name VS Code shows in the status bar.
+    pub fn name(&self) -> &'static str {
+        match self.id {
+            "rust" => "Rust",
+            "c" => "C",
+            "cpp" => "C++",
+            "csharp" => "C#",
+            "java" => "Java",
+            "go" => "Go",
+            "javascript" => "JavaScript",
+            "typescript" => "TypeScript",
+            "json" => "JSON",
+            "css" => "CSS",
+            "python" => "Python",
+            "shellscript" => "Shell Script",
+            "yaml" => "YAML",
+            "toml" => "TOML",
+            "ruby" => "Ruby",
+            "sql" => "SQL",
+            "lua" => "Lua",
+            "html" => "HTML",
+            "markdown" => "Markdown",
+            _ => "Plain Text",
+        }
+    }
+}
+
 pub const PLAINTEXT: Language = Language {
     id: "plaintext",
     line_comment: None,

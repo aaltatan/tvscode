@@ -1,5 +1,12 @@
 // tvscode additions on top of VS Code's defaults. User keybindings.json can override these.
 [
   // VS Code quits with Alt+F4 or Cmd+Q, which a terminal app never receives.
-  { "key": "ctrl+q", "command": "workbench.action.quit" }
+  { "key": "ctrl+q", "command": "workbench.action.quit" },
+
+  // The dumps list Ctrl+K Ctrl+\ for every split direction; in VS Code it is only
+  // splitEditorOrthogonal, and the directional commands have no default key.
+  { "command": "-workbench.action.splitEditorDown" },
+  { "command": "-workbench.action.splitEditorLeft" },
+  { "command": "-workbench.action.splitEditorRight" },
+  { "command": "-workbench.action.splitEditorUp" }
 ]

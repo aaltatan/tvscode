@@ -12,6 +12,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use editor_core::{Buffer, Range, Selection};
 use editor_tui::app::{App, Dispatcher};
+use editor_tui::explorer::{self, Child, Explorer};
 use editor_tui::grid::Screen;
 use editor_tui::render;
 
@@ -35,11 +36,7 @@ fn test_file(name: &str) -> Option<PathBuf> {
 }
 
 fn app_with(text: &str) -> App {
-    let mut app = App::new(Some(PathBuf::from("bench.txt")));
-
-    app.loaded(Ok(Buffer::from_text(text)));
-
-    app
+    App::with_buffer(PathBuf::from("bench.txt"), Buffer::from_text(text))
 }
 
 fn startup(c: &mut Criterion) {
@@ -70,14 +67,11 @@ fn edit_latency(c: &mut Criterion) {
 
     let mut app = app_with(&text);
 
-    let middle = app
-        .editor
-        .text()
-        .line_to_char(app.editor.text().len_lines() / 2)
-        + 10;
+    let editor = app.active_editor_mut().unwrap();
 
-    app.editor
-        .set_selection(Selection::new(vec![Range::cursor(middle)], 0));
+    let middle = editor.text().line_to_char(editor.text().len_lines() / 2) + 10;
+
+    editor.set_selection(Selection::new(vec![Range::cursor(middle)], 0));
 
     let mut screen = Screen::new(200, 60);
 
@@ -107,11 +101,13 @@ fn edit_latency(c: &mut Criterion) {
     // The same keystroke with a cursor on each of 1,000 lines.
     let mut app = app_with(&LINE.repeat(1000));
 
+    let editor = app.active_editor_mut().unwrap();
+
     let cursors = (0..1000)
-        .map(|line| Range::cursor(app.editor.text().line_to_char(line) + 10))
+        .map(|line| Range::cursor(editor.text().line_to_char(line) + 10))
         .collect();
 
-    app.editor.set_selection(Selection::new(cursors, 0));
+    editor.set_selection(Selection::new(cursors, 0));
 
     render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
 
@@ -144,9 +140,11 @@ fn large_file(c: &mut Criterion) {
     group.finish();
 
     // Scrolling: page down through the loaded file, one frame each.
-    let mut app = App::new(Some(path.clone()));
+    let mut app = app_with("");
 
-    app.loaded(Buffer::load(&path));
+    app.active_editor_mut()
+        .unwrap()
+        .replace_buffer(Buffer::load(&path).unwrap());
 
     let mut screen = Screen::new(200, 60);
 
@@ -163,5 +161,57 @@ fn large_file(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, startup, edit_latency, large_file);
+fn folders(c: &mut Criterion) {
+    // A large listing arriving: the explorer rebuilds its rows on the UI thread.
+    let children: Vec<Child> = (0..100_000)
+        .map(|i| Child {
+            name: format!("file{i}.txt"),
+            is_dir: false,
+            ignored: false,
+        })
+        .collect();
+
+    let root = PathBuf::from("root");
+
+    c.bench_function("explorer/listing_100k_entries", |b| {
+        b.iter(|| {
+            let mut explorer = Explorer::new(Some(root.clone()));
+
+            explorer.listed(root.clone(), Ok(children.clone()));
+
+            black_box(explorer)
+        })
+    });
+
+    let Some(folder) = test_file("folder_100k") else {
+        return;
+    };
+
+    // Opening the folder only queues the listing and scan, so the first frame does not wait.
+    c.bench_function("startup/first_paint_folder_100k", |b| {
+        b.iter(|| {
+            let mut app = App::new();
+
+            app.open_folder(folder.clone());
+
+            let mut screen = Screen::new(200, 60);
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+            black_box((app.take_effects().len(), screen))
+        })
+    });
+
+    let mut group = c.benchmark_group("background");
+
+    group.sample_size(10);
+
+    group.bench_function("scan_folder_100k", |b| {
+        b.iter(|| black_box(explorer::scan(&folder).len()))
+    });
+
+    group.finish();
+}
+
+criterion_group!(benches, startup, edit_latency, large_file, folders);
 criterion_main!(benches);

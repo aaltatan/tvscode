@@ -1,0 +1,471 @@
+//! Every command the app implements, by VS Code command ID.
+
+use editor_core::Registry;
+use editor_core::command::register_editor_commands;
+
+use crate::app::{App, Effect, Focus};
+use crate::layout::Direction;
+use crate::tabs::Group;
+
+type Handler = fn(&mut App);
+
+/// Share of a split that `increaseViewSize` and `decreaseViewSize` move.
+const RESIZE_STEP: f32 = 0.05;
+
+/// Workbench commands that take no arguments and cannot fail.
+const WORKBENCH: &[(&str, Handler)] = &[
+    ("workbench.action.files.save", App::save_active),
+    ("workbench.action.files.saveAs", App::save_as_active),
+    ("workbench.action.files.saveAll", App::save_all),
+    ("saveAll", App::save_all),
+    ("workbench.action.files.newUntitledFile", App::new_untitled),
+    ("workbench.action.files.openFile", |app| {
+        app.prompt_open(false)
+    }),
+    ("workbench.action.files.openFolder", |app| {
+        app.prompt_open(true)
+    }),
+    ("workbench.action.quit", App::request_quit),
+    // In a terminal there is one window, so closing it quits.
+    ("workbench.action.closeWindow", App::request_quit),
+    // Tabs.
+    ("workbench.action.closeActiveEditor", App::close_active),
+    ("workbench.action.closeEditorsInGroup", |app| {
+        let tabs = app.group_tabs();
+
+        app.close_tabs(tabs);
+    }),
+    ("workbench.action.closeAllEditors", |app| {
+        let tabs = app.all_tabs();
+
+        app.close_tabs(tabs);
+    }),
+    ("workbench.action.closeAllGroups", |app| {
+        let tabs = app.all_tabs();
+
+        app.close_tabs(tabs);
+    }),
+    ("workbench.action.closeOtherEditors", |app| {
+        let active = app
+            .active_group()
+            .and_then(Group::active_tab)
+            .map(|t| (t.doc, t.view));
+
+        let others = app
+            .group_tabs()
+            .into_iter()
+            .filter(|t| Some(*t) != active)
+            .collect();
+
+        app.close_tabs(others);
+    }),
+    ("workbench.action.closeUnmodifiedEditors", |app| {
+        let clean = app
+            .group_tabs()
+            .into_iter()
+            .filter(|(doc, _)| app.docs.get(doc).is_some_and(|d| !d.editor.is_dirty()))
+            .collect();
+
+        app.close_tabs(clean);
+    }),
+    ("workbench.action.closeGroup", App::close_group),
+    ("workbench.action.reopenClosedEditor", App::reopen_closed),
+    ("workbench.action.nextEditor", |app| app.next_editor(1)),
+    ("workbench.action.previousEditor", |app| app.next_editor(-1)),
+    ("workbench.action.nextEditorInGroup", |app| {
+        step_in_group(app, 1)
+    }),
+    ("workbench.action.previousEditorInGroup", |app| {
+        step_in_group(app, -1)
+    }),
+    ("workbench.action.lastEditorInGroup", |app| {
+        let n = app.active_group().map_or(0, |g| g.tabs.len());
+
+        if n > 0 {
+            app.activate_tab(n - 1);
+        }
+    }),
+    // shortcut: no picker yet (Phase 5); Ctrl+Tab switches straight to the previous editor.
+    (
+        "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
+        |app| mru(app, false),
+    ),
+    (
+        "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup",
+        |app| mru(app, true),
+    ),
+    ("workbench.action.keepEditor", |app| {
+        if let Some(tab) = app.active_group_mut().and_then(Group::active_tab_mut) {
+            tab.preview = false;
+        }
+    }),
+    ("workbench.action.pinEditor", |app| set_pinned(app, true)),
+    ("workbench.action.unpinEditor", |app| set_pinned(app, false)),
+    ("workbench.action.moveEditorLeftInGroup", |app| {
+        move_in_group(app, -1)
+    }),
+    ("workbench.action.moveEditorRightInGroup", |app| {
+        move_in_group(app, 1)
+    }),
+    // Groups.
+    ("workbench.action.splitEditor", |app| {
+        app.split(Direction::Right)
+    }),
+    ("workbench.action.splitEditorRight", |app| {
+        app.split(Direction::Right)
+    }),
+    ("workbench.action.splitEditorLeft", |app| {
+        app.split(Direction::Left)
+    }),
+    ("workbench.action.splitEditorUp", |app| {
+        app.split(Direction::Up)
+    }),
+    ("workbench.action.splitEditorDown", |app| {
+        app.split(Direction::Down)
+    }),
+    // Orthogonal to `workbench.editor.openSideBySideDirection`, which defaults to right.
+    ("workbench.action.splitEditorOrthogonal", |app| {
+        app.split(Direction::Down)
+    }),
+    ("workbench.action.focusLeftGroup", |app| {
+        app.focus_direction(Direction::Left)
+    }),
+    ("workbench.action.focusRightGroup", |app| {
+        app.focus_direction(Direction::Right)
+    }),
+    ("workbench.action.focusAboveGroup", |app| {
+        app.focus_direction(Direction::Up)
+    }),
+    ("workbench.action.focusBelowGroup", |app| {
+        app.focus_direction(Direction::Down)
+    }),
+    ("workbench.action.focusNextGroup", |app| {
+        app.focus_group_by(1)
+    }),
+    ("workbench.action.focusPreviousGroup", |app| {
+        app.focus_group_by(-1)
+    }),
+    ("workbench.action.focusActiveEditorGroup", |app| {
+        app.focus = Focus::Editor
+    }),
+    ("workbench.action.focusFirstEditorGroup", |app| {
+        app.focus_nth_group(0)
+    }),
+    ("workbench.action.focusSecondEditorGroup", |app| {
+        app.focus_nth_group(1)
+    }),
+    ("workbench.action.focusThirdEditorGroup", |app| {
+        app.focus_nth_group(2)
+    }),
+    ("workbench.action.focusFourthEditorGroup", |app| {
+        app.focus_nth_group(3)
+    }),
+    ("workbench.action.focusFifthEditorGroup", |app| {
+        app.focus_nth_group(4)
+    }),
+    ("workbench.action.focusSixthEditorGroup", |app| {
+        app.focus_nth_group(5)
+    }),
+    ("workbench.action.focusSeventhEditorGroup", |app| {
+        app.focus_nth_group(6)
+    }),
+    ("workbench.action.focusEighthEditorGroup", |app| {
+        app.focus_nth_group(7)
+    }),
+    ("workbench.action.moveEditorToNextGroup", |app| {
+        let next = app
+            .layout
+            .neighbor(app.active_group, Direction::Right)
+            .or_else(|| {
+                let order = app.layout.groups();
+
+                let i = order.iter().position(|&g| g == app.active_group)?;
+
+                order.get(i + 1).copied()
+            });
+
+        app.move_tab_to_group(next);
+    }),
+    ("workbench.action.moveEditorToPreviousGroup", |app| {
+        let order = app.layout.groups();
+
+        let previous = order
+            .iter()
+            .position(|&g| g == app.active_group)
+            .and_then(|i| i.checked_sub(1))
+            .map(|i| order[i]);
+
+        if previous.is_some() {
+            app.move_tab_to_group(previous);
+        }
+    }),
+    ("workbench.action.moveEditorToFirstGroup", |app| {
+        let first = app.layout.groups().first().copied();
+
+        if first.is_some() {
+            app.move_tab_to_group(first);
+        }
+    }),
+    ("workbench.action.moveEditorToLastGroup", |app| {
+        let last = app.layout.groups().last().copied();
+
+        if last.is_some() {
+            app.move_tab_to_group(last);
+        }
+    }),
+    ("workbench.action.moveActiveEditorGroupLeft", |app| {
+        move_group(app, Direction::Left)
+    }),
+    ("workbench.action.moveActiveEditorGroupRight", |app| {
+        move_group(app, Direction::Right)
+    }),
+    ("workbench.action.moveActiveEditorGroupUp", |app| {
+        move_group(app, Direction::Up)
+    }),
+    ("workbench.action.moveActiveEditorGroupDown", |app| {
+        move_group(app, Direction::Down)
+    }),
+    ("workbench.action.toggleEditorGroupLayout", |app| {
+        app.layout.toggle_axis()
+    }),
+    ("workbench.action.toggleMaximizeEditorGroup", |app| {
+        app.maximized = !app.maximized && app.groups.len() > 1;
+    }),
+    ("workbench.action.increaseViewSize", |app| {
+        app.layout.resize(app.active_group, RESIZE_STEP);
+    }),
+    ("workbench.action.decreaseViewSize", |app| {
+        app.layout.resize(app.active_group, -RESIZE_STEP);
+    }),
+    // Side bar and explorer.
+    (
+        "workbench.action.toggleSidebarVisibility",
+        App::toggle_sidebar,
+    ),
+    ("workbench.view.explorer", |app| {
+        if app.explorer_focused() {
+            app.focus = Focus::Editor;
+        } else {
+            app.show_explorer(true);
+        }
+    }),
+    ("workbench.action.focusSideBar", |app| {
+        app.show_explorer(true)
+    }),
+    ("workbench.action.focusNextPart", toggle_part),
+    ("workbench.action.focusPreviousPart", toggle_part),
+    ("explorer.newFile", |app| app.prompt_new(false)),
+    ("explorer.newFolder", |app| app.prompt_new(true)),
+    ("renameFile", |app| explorer(app, App::prompt_rename)),
+    ("moveFileToTrash", |app| {
+        explorer(app, |a| a.prompt_delete(true))
+    }),
+    ("deleteFile", |app| {
+        explorer(app, |a| a.prompt_delete(false))
+    }),
+    ("explorer.openToSide", |app| {
+        explorer(app, App::explorer_open_to_side)
+    }),
+    ("list.select", |app| {
+        explorer(app, |a| a.explorer_open(true, true))
+    }),
+    ("explorer.openAndPassFocus", |app| {
+        explorer(app, |a| a.explorer_open(false, true))
+    }),
+    ("filesExplorer.openFilePreserveFocus", |app| {
+        explorer(app, |a| a.explorer_open(true, false))
+    }),
+    ("list.toggleExpand", |app| {
+        explorer(app, |a| a.explorer_open(true, false))
+    }),
+    ("list.expand", |app| {
+        explorer(app, |a| match a.explorer.selected() {
+            Some(row) if row.is_dir && row.expanded => a.explorer.move_by(1),
+            _ => a.explorer_expand(),
+        })
+    }),
+    ("list.collapse", |app| {
+        explorer(app, |a| a.explorer.collapse())
+    }),
+    ("list.collapseAll", |app| {
+        explorer(app, |a| a.explorer.collapse_all())
+    }),
+    ("list.focusDown", |app| {
+        explorer(app, |a| a.explorer.move_by(1))
+    }),
+    ("list.focusUp", |app| {
+        explorer(app, |a| a.explorer.move_by(-1))
+    }),
+    ("list.focusFirst", |app| {
+        explorer(app, |a| a.explorer.cursor = 0)
+    }),
+    ("list.focusLast", |app| {
+        explorer(app, |a| a.explorer.move_by(isize::MAX / 2))
+    }),
+    ("list.focusPageDown", |app| {
+        explorer(app, |a| {
+            a.explorer.move_by(a.explorer.height.max(1) as isize)
+        })
+    }),
+    ("list.focusPageUp", |app| {
+        explorer(app, |a| {
+            a.explorer.move_by(-(a.explorer.height.max(1) as isize))
+        })
+    }),
+    // Nothing is multi-selected, so clearing the selection does nothing.
+    ("list.clear", |_| {}),
+    // The quick-input box.
+    ("quickInput.accept", App::accept_quick_input),
+    ("quickInput.hide", App::hide_quick_input),
+    ("workbench.action.closeQuickOpen", App::hide_quick_input),
+    (
+        "workbench.action.acceptSelectedQuickOpenItem",
+        App::accept_quick_input,
+    ),
+    ("quickInput.next", |app| quick_move(app, 1)),
+    ("quickInput.previous", |app| quick_move(app, -1)),
+    ("quickInput.first", |app| quick_move(app, isize::MIN / 2)),
+    ("quickInput.last", |app| quick_move(app, isize::MAX / 2)),
+];
+
+const OPEN_EDITOR_AT: [&str; 9] = [
+    "workbench.action.openEditorAtIndex1",
+    "workbench.action.openEditorAtIndex2",
+    "workbench.action.openEditorAtIndex3",
+    "workbench.action.openEditorAtIndex4",
+    "workbench.action.openEditorAtIndex5",
+    "workbench.action.openEditorAtIndex6",
+    "workbench.action.openEditorAtIndex7",
+    "workbench.action.openEditorAtIndex8",
+    "workbench.action.openEditorAtIndex9",
+];
+
+pub fn registry() -> Registry<App> {
+    let mut registry = Registry::default();
+
+    register_editor_commands(&mut registry, App::focused_editor);
+
+    for &(id, run) in WORKBENCH {
+        registry.register(id, move |app, _| {
+            run(app);
+
+            Ok(())
+        });
+    }
+
+    for (i, &id) in OPEN_EDITOR_AT.iter().enumerate() {
+        let n = i + 1;
+
+        registry.register(id, move |app, _| {
+            if app.active_group().is_some_and(|g| n <= g.tabs.len()) {
+                app.activate_tab(n - 1);
+            }
+
+            Ok(())
+        });
+    }
+
+    registry.register("editor.action.clipboardCopyAction", |app, _| {
+        if let Some(data) = app.focused_editor().map(|e| e.copy()) {
+            app.copy(data);
+        }
+
+        Ok(())
+    });
+
+    registry.register("editor.action.clipboardCutAction", |app, _| {
+        let Some(editor) = app.focused_editor() else {
+            return Ok(());
+        };
+
+        let data = editor.cut()?;
+
+        app.copy(data);
+
+        Ok(())
+    });
+
+    registry.register("editor.action.clipboardPasteAction", |app, _| {
+        app.waiting += 1;
+
+        app.effects.push(Effect::ReadClipboard);
+
+        Ok(())
+    });
+
+    registry
+}
+
+/// Runs an explorer command only while the explorer has focus.
+fn explorer(app: &mut App, f: impl FnOnce(&mut App)) {
+    if app.explorer_focused() {
+        f(app);
+    }
+}
+
+fn toggle_part(app: &mut App) {
+    if app.explorer_focused() {
+        app.focus = Focus::Editor;
+    } else if app.sidebar_visible {
+        app.focus = Focus::Explorer;
+    }
+}
+
+fn step_in_group(app: &mut App, by: isize) {
+    let Some(group) = app.active_group() else {
+        return;
+    };
+
+    let n = group.tabs.len() as isize;
+
+    if n > 0 {
+        let next = (group.active as isize + by).rem_euclid(n) as usize;
+
+        app.activate_tab(next);
+    }
+}
+
+/// Switches to the most recently used other tab, or the least recently used one.
+fn mru(app: &mut App, least: bool) {
+    let Some(order) = app.active_group().map(Group::mru) else {
+        return;
+    };
+
+    let next = if least { order.last() } else { order.get(1) };
+
+    if let Some(&i) = next {
+        app.activate_tab(i);
+    }
+}
+
+fn set_pinned(app: &mut App, pinned: bool) {
+    if let Some(group) = app.active_group_mut() {
+        group.set_pinned(pinned);
+    }
+}
+
+fn move_in_group(app: &mut App, by: isize) {
+    if let Some(group) = app.active_group_mut() {
+        group.move_active(by);
+    }
+}
+
+fn move_group(app: &mut App, dir: Direction) {
+    if let Some(other) = app.layout.neighbor(app.active_group, dir) {
+        app.layout.swap(app.active_group, other);
+    }
+}
+
+fn quick_move(app: &mut App, by: isize) {
+    if let Some(q) = &mut app.quick_input {
+        if by.abs() > 1 {
+            q.selected = if by < 0 {
+                0
+            } else {
+                q.items.len().saturating_sub(1)
+            };
+        } else {
+            q.move_by(by);
+        }
+    }
+}

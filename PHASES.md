@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 3**
+**Current phase: 4**
 
 ---
 
@@ -98,15 +98,15 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** work on a project, not a single file.
 
-- [ ] Layout tree: editor groups, splits (horizontal and vertical), resize, focus movement
-- [ ] Tabs: open, close, reorder, switch (`Ctrl+Tab`, `Ctrl+PageUp/PageDown`, `Alt+1..9`), dirty indicator, preview tabs
-- [ ] One buffer shared across multiple views
-- [ ] File explorer sidebar: lazy tree, expand and collapse, open, new file and folder, rename, delete, toggle (`Ctrl+B`)
-- [ ] Respect `.gitignore` in project scanning
-- [ ] Save, save as, save all, close with unsaved-changes prompt
-- [ ] File watching: reload unchanged buffers, warn on conflict
-- [ ] Status bar: cursor position, selection count, encoding, line endings, indentation, language
-- [ ] Open folder from command line argument
+- [x] Layout tree: editor groups, splits (horizontal and vertical), resize, focus movement
+- [x] Tabs: open, close, reorder, switch (`Ctrl+Tab`, `Ctrl+PageUp/PageDown`, `Alt+1..9`), dirty indicator, preview tabs
+- [x] One buffer shared across multiple views
+- [x] File explorer sidebar: lazy tree, expand and collapse, open, new file and folder, rename, delete, toggle (`Ctrl+B`)
+- [x] Respect `.gitignore` in project scanning
+- [x] Save, save as, save all, close with unsaved-changes prompt
+- [x] File watching: reload unchanged buffers, warn on conflict
+- [x] Status bar: cursor position, selection count, encoding, line endings, indentation, language
+- [x] Open folder from command line argument
 
 **Done when:**
 - Opening a folder with 100,000 files does not delay first paint.

@@ -193,10 +193,13 @@ fn ok(_: ()) -> Result<(), String> {
 /// Registers the editor commands, reaching the editor inside `C` through `editor`.
 pub fn register_editor_commands<C: 'static>(
     registry: &mut Registry<C>,
-    editor: fn(&mut C) -> &mut Editor,
+    editor: fn(&mut C) -> Option<&mut Editor>,
 ) {
     for &(id, run) in EDITOR_COMMANDS {
-        registry.register(id, move |ctx, args| run(editor(ctx), args));
+        // With no editor focused, editor commands do nothing, as in VS Code.
+        registry.register(id, move |ctx, args| {
+            editor(ctx).map_or(Ok(()), |e| run(e, args))
+        });
     }
 }
 
@@ -211,7 +214,7 @@ mod tests {
     fn runs_editor_commands_by_id() {
         let mut registry = Registry::<Editor>::default();
 
-        register_editor_commands(&mut registry, |e| e);
+        register_editor_commands(&mut registry, |e: &mut Editor| Some(e));
 
         let mut editor = Editor::new(Buffer::from_text("ab"));
 

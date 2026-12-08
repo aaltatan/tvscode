@@ -27,6 +27,7 @@ pub use context::ContextKeys;
 pub use editor::{ClipboardData, Editor, SearchRequest, SearchResult};
 pub use keybinding::{Keymap, Resolution, Rule};
 pub use keys::KeyCombo;
+pub use ropey::Rope;
 pub use selection::{Range, Selection};
 pub use view::Viewport;
 pub use when::When;

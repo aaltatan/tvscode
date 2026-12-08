@@ -1,4 +1,4 @@
-//! Generates the files used by benchmarks and manual testing.
+//! Generates the files used by benchmarks and manual testing, and a folder of 100,000 files.
 //!
 //! cargo run --release -p editor-core --example gen_test_files -- [out_dir]
 //!
@@ -31,6 +31,35 @@ fn main() -> io::Result<()> {
     write_lines(&out_dir.join("1gb.txt"), GB)?;
 
     write_long_line(&out_dir.join("long_line.txt"), 10 * MB)?;
+
+    write_folder(&out_dir.join("folder_100k"), 100, 1000)?;
+
+    Ok(())
+}
+
+/// A project folder of `dirs` folders with `files` small files each.
+fn write_folder(root: &Path, dirs: usize, files: usize) -> io::Result<()> {
+    let last = root
+        .join(format!("d{}", dirs - 1))
+        .join(format!("f{}.txt", files - 1));
+
+    if last.exists() {
+        println!("{} exists, skipped", root.display());
+
+        return Ok(());
+    }
+
+    for d in 0..dirs {
+        let dir = root.join(format!("d{d}"));
+
+        fs::create_dir_all(&dir)?;
+
+        for f in 0..files {
+            fs::write(dir.join(format!("f{f}.txt")), LINE)?;
+        }
+    }
+
+    println!("{} written", root.display());
 
     Ok(())
 }

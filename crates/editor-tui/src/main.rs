@@ -3,17 +3,18 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Sender};
+use std::time::Duration;
 use std::{env, io, thread};
 
 use crossterm::event::{self, Event};
 use crossterm::terminal;
-use editor_core::Buffer;
 use editor_tui::TerminalGuard;
-use editor_tui::app::{App, Dispatcher, Effect, Msg, SaveJob};
+use editor_tui::app::{App, Dispatcher, Effect, Msg};
 use editor_tui::clipboard::{Clipboard, osc52};
 use editor_tui::grid::Screen;
 use editor_tui::input::Keyboard;
 use editor_tui::render;
+use editor_tui::watch;
 
 fn main() -> ExitCode {
     let arg = env::args_os().nth(1);
@@ -92,13 +93,14 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
 
     spawn_input(tx.clone());
 
-    if let Some(path) = path.clone() {
-        let tx = tx.clone();
+    let mut app = App::new();
 
-        thread::spawn(move || tx.send(Msg::Loaded(Buffer::load(&path))));
+    // Like `code`: a folder opens in the explorer, a file in an editor, nothing an untitled file.
+    match path {
+        Some(path) if path.is_dir() => app.open_folder(path),
+        Some(path) => app.open_file(path, false, true),
+        None => app.new_untitled(),
     }
-
-    let mut app = App::new(path);
 
     let mut dispatcher = Dispatcher::with_defaults();
 
@@ -122,6 +124,12 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
         let _ = clipboard_tx.send(Msg::ClipboardText(text));
     });
 
+    let watch_tx = tx.clone();
+
+    let watcher = watch::spawn(Duration::from_secs(1), move |changes| {
+        let _ = watch_tx.send(Msg::Changed(changes));
+    });
+
     // Key and paste events that arrived while a search or clipboard read was running.
     let mut waiting: VecDeque<Event> = VecDeque::new();
 
@@ -141,13 +149,10 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
                 }
                 Msg::Input(Ok(Event::Resize(width, height))) => screen.resize(width, height),
                 Msg::Input(Ok(_)) => {}
-                Msg::Loaded(result) => app.loaded(result),
-                Msg::Saved { version, result } => app.saved(version, result),
-                Msg::Searched(result) => app.searched(result),
-                Msg::ClipboardText(text) => app.clipboard_text(text),
+                msg => app.handle(msg),
             }
 
-            start_effects(&mut app, &tx, &clipboard, &mut stdout)?;
+            start_effects(&mut app, &tx, &clipboard, &watcher, &mut stdout)?;
 
             while !app.busy() {
                 let Some(event) = waiting.pop_front() else {
@@ -160,7 +165,7 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
                     _ => {}
                 }
 
-                start_effects(&mut app, &tx, &clipboard, &mut stdout)?;
+                start_effects(&mut app, &tx, &clipboard, &watcher, &mut stdout)?;
             }
 
             if app.quit {
@@ -174,15 +179,18 @@ fn start_effects(
     app: &mut App,
     tx: &Sender<Msg>,
     clipboard: &Clipboard,
+    watcher: &Sender<Vec<PathBuf>>,
     stdout: &mut io::Stdout,
 ) -> io::Result<()> {
     for effect in app.take_effects() {
         match effect {
-            Effect::Save(job) => spawn_save(job, tx.clone()),
-            Effect::Search(request) => {
+            Effect::Job(job) => {
                 let tx = tx.clone();
 
-                thread::spawn(move || tx.send(Msg::Searched(request.run())));
+                thread::spawn(move || tx.send(job.run()));
+            }
+            Effect::Watch(paths) => {
+                let _ = watcher.send(paths);
             }
             Effect::Copy(text) => {
                 if let Some(osc) = osc52(&text) {
@@ -212,8 +220,4 @@ fn spawn_input(tx: Sender<Msg>) {
             }
         }
     });
-}
-
-fn spawn_save(job: SaveJob, tx: Sender<Msg>) {
-    thread::spawn(move || tx.send(job.run()));
 }

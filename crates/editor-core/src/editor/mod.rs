@@ -96,9 +96,28 @@ struct ColumnState {
     head: (usize, usize),
 }
 
+/// The state of one view of the buffer, kept aside while another view of it is active.
+#[derive(Clone, Debug)]
+struct ViewState {
+    id: u64,
+    selection: Selection,
+    view: Viewport,
+    column: Option<ColumnState>,
+    find_session: Option<Query>,
+    expand_stack: Vec<Selection>,
+    auto_closed: Vec<usize>,
+    cursor_undo: Vec<Selection>,
+    cursor_redo: Vec<Selection>,
+}
+
+/// One buffer and its history, shown in one or more views. The active view's state lives in
+/// the fields below; the other views are parked and follow every edit.
 #[derive(Clone, Debug)]
 pub struct Editor {
     buffer: Buffer,
+    view_id: u64,
+    next_view_id: u64,
+    parked: Vec<ViewState>,
     selection: Selection,
     pub view: Viewport,
     pub tab_size: usize,
@@ -129,6 +148,9 @@ impl Editor {
 
         Self {
             buffer,
+            view_id: 0,
+            next_view_id: 0,
+            parked: Vec::new(),
             selection: Selection::single(0),
             view: Viewport::default(),
             tab_size,
@@ -214,7 +236,7 @@ impl Editor {
         };
 
         for changes in group.undo.iter().rev() {
-            self.buffer.apply(changes);
+            self.apply(changes);
         }
 
         self.state = self.undo_stack.last().map_or(0, |g| g.id);
@@ -232,7 +254,7 @@ impl Editor {
         };
 
         for changes in &group.redo {
-            self.buffer.apply(changes);
+            self.apply(changes);
         }
 
         self.state = group.id;
@@ -331,7 +353,7 @@ impl Editor {
 
         let before = self.selection.clone();
 
-        self.buffer.apply(&changes);
+        self.apply(&changes);
 
         let selection = after(self, &changes);
 
@@ -420,31 +442,184 @@ impl Editor {
         })
     }
 
-    /// Maps the selection through `changes`. A non-empty range keeps its start before text
-    /// inserted exactly there, so indenting a selected block keeps it selected.
+    /// Maps the selection through `changes`.
     fn mapped_selection(&self, changes: &ChangeSet) -> Selection {
-        let map_range = |r: &Range| {
-            let start_assoc = if r.is_empty() {
-                Assoc::After
-            } else {
-                Assoc::Before
-            };
+        map_selection(&self.selection, changes)
+    }
 
-            let start = changes.map(r.start(), start_assoc);
+    /// Applies changes to the buffer and moves the parked views' selections with them.
+    fn apply(&mut self, changes: &ChangeSet) {
+        self.buffer.apply(changes);
 
-            let end = changes.map(r.end(), Assoc::After);
+        for v in &mut self.parked {
+            v.selection = map_selection(&v.selection, changes);
 
-            if r.head < r.anchor {
-                Range::new(end, start)
-            } else {
-                Range::new(start, end)
-            }
+            v.auto_closed.clear();
+
+            v.column = None;
+
+            v.cursor_undo.clear();
+
+            v.cursor_redo.clear();
+        }
+    }
+
+    /// ID of the active view.
+    pub fn view_id(&self) -> u64 {
+        self.view_id
+    }
+
+    pub fn view_count(&self) -> usize {
+        1 + self.parked.len()
+    }
+
+    /// Adds a view with a copy of the active view's selection and scroll position.
+    pub fn add_view(&mut self) -> u64 {
+        self.next_view_id += 1;
+
+        self.parked.push(ViewState {
+            id: self.next_view_id,
+            selection: self.selection.clone(),
+            view: self.view,
+            column: None,
+            find_session: None,
+            expand_stack: Vec::new(),
+            auto_closed: Vec::new(),
+            cursor_undo: Vec::new(),
+            cursor_redo: Vec::new(),
+        });
+
+        self.next_view_id
+    }
+
+    /// Makes view `id` the one commands act on. False when there is no such view.
+    pub fn activate_view(&mut self, id: u64) -> bool {
+        if id == self.view_id {
+            return true;
+        }
+
+        let Some(i) = self.parked.iter().position(|v| v.id == id) else {
+            return false;
         };
 
-        Selection::new(
-            self.selection.ranges().iter().map(map_range).collect(),
-            self.selection.primary_index(),
-        )
+        let mut v = self.parked.swap_remove(i);
+
+        self.swap_view(&mut v);
+
+        self.parked.push(v);
+
+        true
+    }
+
+    /// Removes a view. Removing the active one activates another, if any is left.
+    pub fn remove_view(&mut self, id: u64) {
+        if id != self.view_id {
+            self.parked.retain(|v| v.id != id);
+        } else if let Some(mut v) = self.parked.pop() {
+            self.swap_view(&mut v);
+        }
+    }
+
+    fn swap_view(&mut self, v: &mut ViewState) {
+        mem::swap(&mut self.view_id, &mut v.id);
+
+        mem::swap(&mut self.selection, &mut v.selection);
+
+        mem::swap(&mut self.view, &mut v.view);
+
+        mem::swap(&mut self.column, &mut v.column);
+
+        mem::swap(&mut self.find_session, &mut v.find_session);
+
+        mem::swap(&mut self.expand_stack, &mut v.expand_stack);
+
+        mem::swap(&mut self.auto_closed, &mut v.auto_closed);
+
+        mem::swap(&mut self.cursor_undo, &mut v.cursor_undo);
+
+        mem::swap(&mut self.cursor_redo, &mut v.cursor_redo);
+    }
+
+    /// Replaces the whole text, e.g. when a file finishes loading. Clears the history, detects
+    /// the indentation again and keeps every view, with cursors moved to the start.
+    pub fn replace_buffer(&mut self, buffer: Buffer) {
+        if let Some((insert_spaces, tab_size)) = language::detect_indentation(buffer.text()) {
+            self.insert_spaces = insert_spaces;
+
+            self.tab_size = tab_size;
+        }
+
+        self.buffer = buffer;
+
+        self.undo_stack.clear();
+
+        self.redo_stack.clear();
+
+        self.next_group_id += 1;
+
+        self.state = self.next_group_id;
+
+        self.saved_state = self.state;
+
+        self.last_kind = EditKind::Other;
+
+        for v in &mut self.parked {
+            v.selection = Selection::single(0);
+
+            v.view.top = 0;
+
+            v.view.left = 0;
+        }
+
+        self.selection = Selection::single(0);
+
+        self.view.top = 0;
+
+        self.view.left = 0;
+
+        self.clear_transient();
+
+        self.auto_closed.clear();
+
+        self.cursor_undo.clear();
+
+        self.cursor_redo.clear();
+    }
+
+    /// Takes in the file's new contents after it changed on disk, when the text is still at
+    /// `version`. `change` (from `change::diff`) turns the current text into the new one and is
+    /// applied as one undoable edit, as VS Code does; the result counts as saved.
+    pub fn reload(&mut self, buffer: Buffer, change: Option<Change>, version: u64) -> bool {
+        if version != self.version() {
+            return false;
+        }
+
+        if self.buffer.read_only() || buffer.read_only() {
+            // Read-only text cannot be edited, so start over with the new contents.
+            self.replace_buffer(buffer);
+
+            return true;
+        }
+
+        if let Some(change) = change {
+            self.push_undo_stop();
+
+            if self
+                .transact(EditKind::Other, vec![change], Self::mapped_selection)
+                .is_err()
+            {
+                return false;
+            }
+
+            self.push_undo_stop();
+        }
+
+        // Same text; this also takes the file's line ending and BOM.
+        self.buffer = buffer;
+
+        self.saved_state = self.state;
+
+        true
     }
 
     fn line_of(&self, pos: usize) -> usize {
@@ -528,6 +703,33 @@ impl Editor {
     pub fn take_search(&mut self) -> Option<SearchRequest> {
         self.request.take()
     }
+}
+
+/// Maps a selection through `changes`. A non-empty range keeps its start before text inserted
+/// exactly there, so indenting a selected block keeps it selected.
+fn map_selection(selection: &Selection, changes: &ChangeSet) -> Selection {
+    let map_range = |r: &Range| {
+        let start_assoc = if r.is_empty() {
+            Assoc::After
+        } else {
+            Assoc::Before
+        };
+
+        let start = changes.map(r.start(), start_assoc);
+
+        let end = changes.map(r.end(), Assoc::After);
+
+        if r.head < r.anchor {
+            Range::new(end, start)
+        } else {
+            Range::new(start, end)
+        }
+    };
+
+    Selection::new(
+        selection.ranges().iter().map(map_range).collect(),
+        selection.primary_index(),
+    )
 }
 
 /// Converts `\r\n` and `\r` to `\n`, then `\n` to `eol`.
