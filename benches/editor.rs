@@ -124,6 +124,73 @@ fn edit_latency(c: &mut Criterion) {
     });
 }
 
+/// One 10 MB line, like minified code, with the cursor near its end.
+fn long_line(c: &mut Criterion) {
+    let text = "{\"key\": [1, 2, 3], \"name\": \"value\"}, ".repeat(10 * 1024 * 1024 / 40);
+
+    let mut app = app_with(&text);
+
+    let editor = app.active_editor_mut().unwrap();
+
+    let near_end = editor.text().len_chars() - 100;
+
+    editor.set_selection(Selection::new(vec![Range::cursor(near_end)], 0));
+
+    let mut screen = Screen::new(200, 60);
+
+    render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+    let keys = [
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    ];
+
+    let mut i = 0;
+
+    let mut dispatcher = Dispatcher::with_defaults();
+
+    c.bench_function("edit/keystroke_10mb_line", |b| {
+        b.iter(|| {
+            dispatcher.handle_key(&mut app, keys[i % 2]);
+
+            i += 1;
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+        })
+    });
+
+    // The same line as parsed, highlighted JSON: highlights stay near the cursor, so an edit
+    // maps a bounded number of spans.
+    let mut app = App::with_buffer(
+        PathBuf::from("a.json"),
+        Buffer::from_text(&format!("[{text}]")),
+    );
+
+    app.active_editor_mut()
+        .unwrap()
+        .set_selection(Selection::new(vec![Range::cursor(near_end)], 0));
+
+    render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+    parse_now(&mut app);
+
+    assert!(!app.active_editor().unwrap().syntax().spans().is_empty());
+
+    c.bench_function("edit/keystroke_json_10mb_line_highlighted", |b| {
+        b.iter(|| {
+            dispatcher.handle_key(&mut app, keys[i % 2]);
+
+            i += 1;
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+            app.request_syntax();
+
+            black_box(app.take_effects().len());
+        })
+    });
+}
+
 fn large_file(c: &mut Criterion) {
     let Some(path) = test_file("1gb.txt") else {
         return;
@@ -209,7 +276,12 @@ fn folders(c: &mut Criterion) {
     group.sample_size(10);
 
     group.bench_function("scan_folder_100k", |b| {
-        b.iter(|| black_box(explorer::scan(&folder).len()))
+        let excludes = editor_tui::config::excludes(
+            &folder,
+            &editor_core::settings::Settings::default().files_exclude(),
+        );
+
+        b.iter(|| black_box(explorer::scan(&folder, &excludes).len()))
     });
 
     group.finish();
@@ -397,6 +469,7 @@ criterion_group!(
     benches,
     startup,
     edit_latency,
+    long_line,
     large_file,
     folders,
     navigation,

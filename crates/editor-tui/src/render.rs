@@ -63,6 +63,10 @@ pub(crate) struct Palette {
     /// An option toggle that is on.
     toggle_on: Color,
     toggle_on_fg: Color,
+    /// The scrollbar: the visible part, find matches and cursors.
+    slider: Color,
+    ruler_find: Color,
+    cursor: Color,
 }
 
 impl Palette {
@@ -110,6 +114,9 @@ impl Palette {
             find_highlight: c("editor.findMatchHighlightBackground"),
             toggle_on: c("inputOption.activeBackground"),
             toggle_on_fg: c("inputOption.activeForeground"),
+            slider: c("scrollbarSlider.background"),
+            ruler_find: c("editorOverviewRuler.findMatchForeground"),
+            cursor: c("editorCursor.foreground"),
         }
     }
 }
@@ -146,6 +153,8 @@ fn paint(app: &mut App, grid: &mut Grid) -> Option<(u16, u16)> {
 
     let mut search_cursor = None;
 
+    app.hits.explorer = None;
+
     if sidebar > 0 {
         let rect = Rect {
             x: 0,
@@ -169,6 +178,10 @@ fn paint(app: &mut App, grid: &mut Grid) -> Option<(u16, u16)> {
         width: width - left,
         height: main_height,
     };
+
+    app.hits.area = area;
+
+    app.hits.groups.clear();
 
     let mut cursor = draw_groups(p, app, grid, area);
 
@@ -217,9 +230,26 @@ fn draw_groups(p: &Palette, app: &mut App, grid: &mut Grid, area: Rect) -> Optio
 
         let active = id == app.active_group;
 
-        draw_tabs(p, app, group, grid, rect, active);
+        let tabs = draw_tabs(p, app, group, grid, rect, active);
 
-        let Some(tab) = group.active_tab().cloned() else {
+        let text_area = Rect {
+            y: rect.y + 1,
+            height: rect.height.saturating_sub(1),
+            ..rect
+        };
+
+        let tab = group.active_tab().cloned();
+
+        app.hits.groups.push(crate::mouse::GroupHit {
+            id,
+            rect,
+            tabs,
+            text: text_area,
+            gutter: 0,
+            scrollbar: None,
+        });
+
+        let Some(tab) = tab else {
             continue;
         };
 
@@ -231,19 +261,36 @@ fn draw_groups(p: &Palette, app: &mut App, grid: &mut Grid, area: Rect) -> Optio
 
         editor.activate_view(tab.view);
 
-        let text_area = Rect {
-            y: rect.y + 1,
-            height: rect.height.saturating_sub(1),
-            ..rect
+        let settings = app.settings.editor(editor.language().id);
+
+        let gutter = if settings.line_numbers {
+            (gutter_width(editor.text().len_lines()) as u16).min(text_area.width)
+        } else {
+            0
         };
 
-        let gutter = (gutter_width(editor.text().len_lines()) as u16).min(text_area.width);
+        // The scrollbar takes the last column.
+        let scrollbar = (settings.scrollbar && text_area.width > gutter + 2)
+            .then(|| text_area.x + text_area.width - 1);
 
-        editor.view.width = (text_area.width - gutter) as usize;
+        editor.view.width = (text_area.width - gutter - u16::from(scrollbar.is_some())) as usize;
 
         editor.view.height = text_area.height as usize;
 
-        if active {
+        if let Some(hit) = app.hits.groups.last_mut() {
+            hit.gutter = gutter;
+
+            hit.scrollbar = scrollbar;
+        }
+
+        editor.set_wrap(crate::config::wrap_column(
+            &settings,
+            doc.wrap_toggled,
+            editor.view.width,
+        ));
+
+        // Only after the selection or text changed: scrolling moves the view on its own.
+        if active && editor.take_reveal() {
             editor.scroll_to_cursor();
         }
 
@@ -263,6 +310,10 @@ fn draw_groups(p: &Palette, app: &mut App, grid: &mut Grid, area: Rect) -> Optio
         };
 
         let at = draw_text_colored(p, editor, grid, text_area, gutter, &look);
+
+        if let Some(x) = scrollbar {
+            draw_scrollbar(p, editor, grid, x, text_area, marks);
+        }
 
         if !active {
             continue;
@@ -296,7 +347,73 @@ fn clear(grid: &mut Grid, rect: Rect, fg: Color, bg: Color) {
     }
 }
 
+/// A one-column scrollbar like VS Code's overview ruler: the visible lines as a slider, with marks
+/// for find matches and cursors. Each cell stands for a run of lines; marks are found by binary
+/// search, so the cost is per cell, not per match.
+fn draw_scrollbar(
+    p: &Palette,
+    editor: &Editor,
+    grid: &mut Grid,
+    x: u16,
+    area: Rect,
+    marks: &[(usize, usize)],
+) {
+    let rope = editor.text();
+
+    let lines = rope.len_lines();
+
+    let height = area.height as usize;
+
+    if height == 0 {
+        return;
+    }
+
+    let view = editor.view_rows();
+
+    let (first, last) = (
+        view.first().map_or(0, |r| r.line),
+        view.last().map_or(0, |r| r.line),
+    );
+
+    // Cell `i` covers lines `start(i)..start(i + 1)`, at least one.
+    let start = |i: usize| i * lines / height;
+
+    let ranges = editor.selection().ranges();
+
+    for i in 0..height {
+        let (a, b) = (start(i), start(i + 1).max(start(i) + 1).min(lines));
+
+        let (from, to) = (
+            rope.line_to_char(a.min(lines)),
+            rope.line_to_char(b.min(lines)),
+        );
+
+        let has_cursor = ranges
+            .get(ranges.partition_point(|r| r.head < from))
+            .is_some_and(|r| r.head < to || (b == lines && r.head == to));
+
+        let has_match = marks
+            .get(marks.partition_point(|m| m.0 < from))
+            .is_some_and(|m| m.0 < to);
+
+        let in_view = a <= last && first < b.max(a + 1);
+
+        let bg = if in_view { p.slider } else { p.bg };
+
+        let (symbol, fg) = if has_cursor {
+            ("━", p.cursor)
+        } else if has_match {
+            ("━", p.ruler_find)
+        } else {
+            (" ", p.fg)
+        };
+
+        grid.set(x, area.y + i as u16, symbol, 1, fg, bg);
+    }
+}
+
 /// The tab bar: name, a dot when dirty, a flag when pinned. The active tab stays in view.
+/// Returns where each tab was drawn: first and last column (exclusive) and its index.
 fn draw_tabs(
     p: &Palette,
     app: &App,
@@ -304,9 +421,11 @@ fn draw_tabs(
     grid: &mut Grid,
     rect: Rect,
     active_group: bool,
-) {
+) -> Vec<(u16, u16, usize)> {
+    let mut spans = Vec::new();
+
     if rect.height == 0 {
-        return;
+        return spans;
     }
 
     clear(
@@ -355,7 +474,11 @@ fn draw_tabs(
             _ => (p.tab_inactive_fg, p.tab_inactive_bg),
         };
 
+        let start = x;
+
         x = put_str_clipped(grid, x, rect.y, label, fg, bg, rect.x + rect.width);
+
+        spans.push((start, x, i));
 
         if x >= rect.x + rect.width {
             break;
@@ -364,6 +487,8 @@ fn draw_tabs(
         // One column between tabs, like VS Code's tab border.
         x += 1;
     }
+
+    spans
 }
 
 fn draw_explorer(p: &Palette, app: &mut App, grid: &mut Grid, rect: Rect) {
@@ -470,6 +595,14 @@ fn draw_explorer(p: &Palette, app: &mut App, grid: &mut Grid, rect: Rect) {
 
         put_str_clipped(grid, rect.x, y, &label, fg, bg, right);
     }
+
+    let rows = Rect {
+        y: rows_y,
+        height: height as u16,
+        ..rect
+    };
+
+    app.hits.explorer = Some((rows, app.explorer.top));
 }
 
 /// The question box at the top centre. Returns the cursor for a text field.
@@ -1197,10 +1330,16 @@ fn draw_text_colored(
 
     let tab = editor.tab_size.max(1);
 
-    let rows = view.height.min(area.height as usize);
+    let height = view.height.min(area.height as usize);
 
-    // Folded lines are skipped: rows are visible lines.
-    let shown = editor.visible_lines(view.top, rows);
+    // Folded lines are skipped; with word wrap a line takes several rows.
+    let rows = editor.view_rows();
+
+    let rows = &rows[..rows.len().min(height)];
+
+    let wrapped = editor.wrap().is_some();
+
+    let shown: Vec<usize> = rows.iter().map(|r| r.line).collect();
 
     let code = look.theme.is_some();
 
@@ -1223,7 +1362,11 @@ fn draw_text_colored(
         .filter(|i| *i > 0)
         .map(|i| (i - 1) / tab * tab);
 
-    let cursor_row = shown.iter().position(|l| *l == cursor_line);
+    let at_cursor = editor.row_of(primary.head);
+
+    let cursor_row = rows
+        .iter()
+        .position(|r| (r.line, r.index) == (at_cursor.line, at_cursor.index));
 
     let active_rows = active.zip(cursor_row).map(|(col, row)| {
         let inside = |r: usize| limits.get(r).is_some_and(|&g| g > col);
@@ -1243,12 +1386,17 @@ fn draw_text_colored(
         (col, start..=end)
     });
 
-    for (row, &line) in shown.iter().enumerate() {
-        let folded = code && editor.is_folded(line);
+    for (row, r) in rows.iter().enumerate() {
+        let line = r.line;
+
+        let first_row = r.index == 0;
+
+        let folded = code && first_row && editor.is_folded(line);
 
         let y = area.y + row as u16;
 
-        if gutter > 0 {
+        // A wrapped line's number is on its first row only.
+        if gutter > 0 && first_row {
             let number_fg = if line == cursor_line {
                 p.line_number_active
             } else {
@@ -1298,12 +1446,20 @@ fn draw_text_colored(
 
         let plain = (look.fg, look.bg);
 
+        // Ranges, marks and spans are sorted, so each cell looks them up by binary search: a long
+        // line with many of them costs no more per cell.
         let style = |pos: usize| {
-            let selected = on_line.iter().any(|r| r.start() <= pos && pos < r.end());
+            let near = &on_line[on_line.partition_point(|r| r.end() < pos)..];
 
-            let secondary_cursor = on_line.iter().any(|r| r.head == pos && *r != primary);
+            let near = &near[..near.partition_point(|r| r.start() <= pos)];
 
-            let mark = marks_on_line.iter().find(|m| m.0 <= pos && pos < m.1);
+            let selected = near.iter().any(|r| r.start() <= pos && pos < r.end());
+
+            let secondary_cursor = near.iter().any(|r| r.head == pos && *r != primary);
+
+            let mark = marks_on_line
+                .get(marks_on_line.partition_point(|m| m.1 <= pos))
+                .filter(|m| m.0 <= pos);
 
             let matched = bracket.is_some_and(|(a, b)| pos == a || pos == b);
 
@@ -1316,8 +1472,8 @@ fn draw_text_colored(
             };
 
             let fg = spans_on_line
-                .iter()
-                .find(|s| s.start <= pos && pos < s.end)
+                .get(spans_on_line.partition_point(|s| s.end <= pos))
+                .filter(|s| s.start <= pos)
                 .and_then(|s| look.theme.and_then(|t| t.token(s.scope)))
                 .map_or(look.fg, color);
 
@@ -1340,15 +1496,41 @@ fn draw_text_colored(
             (c < guide_end && c.is_multiple_of(tab) && bg == look.bg).then_some(fg)
         };
 
-        let right = view.left + view.width;
+        let content = text::line_content(rope, line);
 
-        let mut col = 0;
+        // A wrapped row shows its own text after its indentation. Otherwise start at the first
+        // grapheme that reaches the view, and take only what fits: a long line costs what is shown.
+        let (left, indent, skip, mut col, shown_chars) = if wrapped {
+            (
+                r.start_col,
+                r.indent,
+                r.start - line_start,
+                r.start_col,
+                r.end - line_start,
+            )
+        } else {
+            let (skip, col) = editor.grapheme_at_col(line, view.left);
 
-        let mut pos = line_start;
+            // shortcut: a grapheme takes at least one cell, so this many chars fill the view
+            // unless the text is mostly combining marks; such a line ends early on screen.
+            let end = (skip + view.width * 4 + 16).min(content.len_chars());
 
-        let mut leading = true;
+            (view.left, 0, skip, col, end)
+        };
 
-        for g in text::line_string(rope, line).graphemes(true) {
+        // Spaces may hang past a wrapped row's edge; they are not drawn.
+        let right = left + view.width.saturating_sub(indent);
+
+        // Screen x of visual column `c`.
+        let x_of = |c: usize| (x0 + gutter + indent + c - left) as u16;
+
+        let mut pos = line_start + skip;
+
+        let mut leading = first_row && content.chars().take(skip).all(|c| c == ' ' || c == '\t');
+
+        let window: std::borrow::Cow<str> = content.slice(skip..shown_chars).into();
+
+        for g in window.graphemes(true) {
             if col >= right {
                 break;
             }
@@ -1357,14 +1539,14 @@ fn draw_text_colored(
 
             leading &= g == " " || g == "\t";
 
-            if col + width > view.left {
+            if col + width > left {
                 let (fg, bg) = style(pos);
 
-                if g == "\t" || g == " " || col < view.left || col + width > right {
+                if g == "\t" || g == " " || col < left || col + width > right {
                     // Whitespace, and wide graphemes cut by the view edge, are spaces, or guides
                     // in the indentation.
-                    for c in col.max(view.left)..(col + width).min(right) {
-                        let x = (x0 + gutter + c - view.left) as u16;
+                    for c in col.max(left)..(col + width).min(right) {
+                        let x = x_of(c);
 
                         match guide(c, bg).filter(|_| leading) {
                             Some(guide_fg) => grid.set(x, y, "│", 1, guide_fg, bg),
@@ -1374,14 +1556,7 @@ fn draw_text_colored(
                 } else {
                     let mut buf = [0; 4];
 
-                    grid.set(
-                        (x0 + gutter + col - view.left) as u16,
-                        y,
-                        displayed(g, &mut buf),
-                        width,
-                        fg,
-                        bg,
-                    );
+                    grid.set(x_of(col), y, displayed(g, &mut buf), width, fg, bg);
                 }
             }
 
@@ -1391,53 +1566,47 @@ fn draw_text_colored(
         }
 
         // A selected line break or a secondary cursor at the line end shows as one cell.
-        if (view.left..right).contains(&col) && style(pos) != plain {
+        if r.last && (left..right).contains(&col) && style(pos) != plain {
             let (fg, bg) = style(pos);
 
-            grid.set((x0 + gutter + col - view.left) as u16, y, " ", 1, fg, bg);
+            grid.set(x_of(col), y, " ", 1, fg, bg);
 
             col += 1;
         }
 
         // A collapsed fold shows `⋯` after its header.
-        if folded && col + 2 < right && col >= view.left {
-            let x = (x0 + gutter + col + 1 - view.left) as u16;
+        if r.last && code && editor.is_folded(line) && col + 2 < right && col >= left {
+            let x = x_of(col + 1);
 
-            put_str_clipped(
-                grid,
-                x,
-                y,
-                "⋯",
-                p.dim,
-                look.bg,
-                (x0 + gutter + right - view.left) as u16,
-            );
+            put_str_clipped(grid, x, y, "⋯", p.dim, look.bg, x_of(right));
         }
 
         // Blank lines continue the guides of the block they are in.
         if leading {
-            for c in col.max(view.left)..guide_end.min(right) {
+            for c in col.max(left)..guide_end.min(right) {
                 if let Some(guide_fg) = guide(c, look.bg) {
-                    grid.set(
-                        (x0 + gutter + c - view.left) as u16,
-                        y,
-                        "│",
-                        1,
-                        guide_fg,
-                        look.bg,
-                    );
+                    grid.set(x_of(c), y, "│", 1, guide_fg, look.bg);
                 }
             }
         }
     }
 
-    let (line, col) = editor.cursor_position();
-
     let row = cursor_row?;
 
-    let visible = line >= view.top && (view.left..view.left + view.width).contains(&col);
+    let col = editor.visual_col(primary.head);
 
-    visible.then(|| ((x0 + gutter + col - view.left) as u16, area.y + row as u16))
+    let x = if wrapped {
+        // A cursor on spaces hanging past the edge stays on the last cell.
+        editor
+            .cell_in_row(&at_cursor, primary.head)
+            .min(view.width.saturating_sub(1))
+    } else if (view.left..view.left + view.width).contains(&col) {
+        col - view.left
+    } else {
+        return None;
+    };
+
+    Some(((x0 + gutter + x) as u16, area.y + row as u16))
 }
 
 fn draw_status(p: &Palette, app: &App, grid: &mut Grid, y: u16) {
@@ -1590,8 +1759,119 @@ mod tests {
         (grid.rows(), cursor)
     }
 
+    /// An app showing `text`, without the scrollbar unless a test turns it on.
     fn app_with(text: &str) -> App {
-        App::with_buffer(PathBuf::from("test.txt"), Buffer::from_text(text))
+        let mut app = App::with_buffer(PathBuf::from("test.txt"), Buffer::from_text(text));
+
+        app.settings = editor_core::settings::Settings::parse(
+            r#"{ "editor.scrollbar": { "vertical": "hidden" } }"#,
+        )
+        .unwrap();
+
+        app
+    }
+
+    #[test]
+    fn word_wrap_draws_rows_with_one_line_number() {
+        let mut app = app_with(
+            "  one two three four
+x",
+        );
+
+        app.settings = editor_core::settings::Settings::parse(
+            r#"{ "editor.wordWrap": "on", "editor.scrollbar": { "vertical": "hidden" } }"#,
+        )
+        .unwrap();
+
+        editor(&mut app).cursor_end(false);
+
+        let (rows, cursor) = screen_text(&mut app, 15, 6);
+
+        assert_eq!(
+            &rows[1..5],
+            [
+                "   1 │ one two ",
+                "       three   ",
+                "       four    ",
+                "   2 x         "
+            ]
+        );
+
+        assert_eq!(cursor, Some((11, 3)));
+    }
+
+    #[test]
+    fn scrollbar_shows_the_view_find_matches_and_cursors() {
+        let text: String = (0..40)
+            .map(|i| {
+                if i == 30 {
+                    "match
+"
+                    .to_string()
+                } else {
+                    format!(
+                        "{i}
+"
+                    )
+                }
+            })
+            .collect();
+
+        let mut app = App::with_buffer(PathBuf::from("test.txt"), Buffer::from_text(&text));
+
+        let (rows, _) = screen_text(&mut app, 12, 12);
+
+        // No find yet: the slider covers the top quarter, the cursor is marked at the top.
+        let bar: Vec<String> = rows[1..11]
+            .iter()
+            .map(|r| r.chars().last().unwrap().to_string())
+            .collect();
+
+        assert_eq!(bar[0], "━");
+
+        assert!(bar[1..].iter().all(|c| c == " "), "{bar:?}");
+
+        let grid_bg = |app: &mut App, y: u16| {
+            let mut grid = Grid::new(12, 12);
+
+            paint(app, &mut grid);
+
+            grid.cell_mut(11, y).map(|c| c.bg)
+        };
+
+        let slider = dark().slider;
+
+        assert_eq!(grid_bg(&mut app, 1), Some(slider));
+
+        assert_ne!(grid_bg(&mut app, 8), Some(slider));
+
+        // A find match on line 31 is marked three quarters down.
+        let d = crate::app::Dispatcher::with_defaults();
+
+        d.run(&mut app, "actions.find", None);
+
+        d.run(
+            &mut app,
+            "type",
+            Some(&serde_json::json!({ "text": "match" })),
+        );
+
+        for _ in 0..3 {
+            for effect in app.take_effects() {
+                if let crate::app::Effect::Job(job) = effect {
+                    let msg = job.run(&|_| {});
+
+                    app.handle(msg);
+                }
+            }
+        }
+
+        let (rows, _) = screen_text(&mut app, 12, 12);
+
+        let marked: Vec<usize> = (1..11).filter(|&y| rows[y].ends_with('━')).collect();
+
+        // Find selected the match, so the cursor moved there too.
+        assert_eq!(marked, [8]);
     }
 
     fn editor(app: &mut App) -> &mut Editor {

@@ -3,11 +3,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
-use crossterm::event::{self, Event};
+use crossterm::event::{self, Event, MouseEventKind};
 use crossterm::terminal;
 use editor_tui::TerminalGuard;
 use editor_tui::app::{App, Dispatcher, Effect, Msg};
@@ -101,6 +101,9 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
 
     app.config_dir = state::config_dir();
 
+    // Indentation, wrapping and the theme show in the first frame.
+    app.load_settings_now();
+
     let tick_tx = tx.clone();
 
     // The quick-open matcher calls this from its threads when it has new results.
@@ -109,17 +112,27 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
     });
 
     // Like `code`: a folder opens in the explorer, a file in an editor, nothing an untitled file.
+    // The folder's last session (or, without one, the last session outside a folder) comes back
+    // first.
     match path {
-        Some(path) if path.is_dir() => app.open_folder(path),
+        Some(path) if path.is_dir() => {
+            app.open_folder(path);
+
+            app.restore_session_now();
+        }
         Some(path) => {
             app.load_recent();
+
+            app.restore_session_now();
 
             app.open_file(path, false, true);
         }
         None => {
             app.load_recent();
 
-            app.new_untitled();
+            if !app.restore_session_now() {
+                app.new_untitled();
+            }
         }
     }
 
@@ -162,18 +175,35 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
 
         start_effects(&mut app, &tx, &clipboard, &watcher, &mut stdout)?;
 
-        // Block until something happens, then take everything already queued before redrawing.
-        let Ok(first) = rx.recv() else {
-            return Ok(());
+        // Block until something happens or a timer is due, then take everything already queued
+        // before redrawing.
+        let first = match app.deadline() {
+            Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Timeout) => {
+                    app.timer();
+
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+            None => match rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => return Ok(()),
+            },
         };
 
         for msg in std::iter::once(first).chain(rx.try_iter()) {
             match msg {
                 Msg::Input(Err(e)) => return Err(e),
-                Msg::Input(Ok(event @ (Event::Key(_) | Event::Paste(_)))) => {
+                Msg::Input(Ok(event @ (Event::Key(_) | Event::Paste(_) | Event::Mouse(_)))) => {
                     waiting.push_back(event);
                 }
                 Msg::Input(Ok(Event::Resize(width, height))) => screen.resize(width, height),
+                Msg::Input(Ok(Event::FocusLost)) => app.window_blurred(),
+                Msg::Keybindings { rules, errors } => {
+                    dispatcher.set_user_rules(&mut app, rules, &errors);
+                }
                 Msg::Input(Ok(_)) => {}
                 msg => app.handle(msg),
             }
@@ -188,6 +218,7 @@ fn run(path: Option<PathBuf>, keyboard: Keyboard) -> io::Result<()> {
                 match event {
                     Event::Key(key) => dispatcher.handle_key(&mut app, key),
                     Event::Paste(text) => app.paste(&text),
+                    Event::Mouse(mouse) => dispatcher.handle_mouse(&mut app, mouse),
                     _ => {}
                 }
 
@@ -246,6 +277,13 @@ fn spawn_input(tx: Sender<Msg>) {
     thread::spawn(move || {
         loop {
             let event = event::read();
+
+            // Pointer motion without a button changes nothing; skipping it keeps the loop idle.
+            if let Ok(Event::Mouse(m)) = &event
+                && m.kind == MouseEventKind::Moved
+            {
+                continue;
+            }
 
             let failed = event.is_err();
 

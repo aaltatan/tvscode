@@ -55,7 +55,7 @@ impl App {
     }
 
     /// A view of `doc` for a new tab: the document's own view while no tab shows it.
-    fn new_view(&mut self, doc: DocId) -> Option<u64> {
+    pub(crate) fn new_view(&mut self, doc: DocId) -> Option<u64> {
         let unused = self.tab_count(doc) == 0;
 
         let editor = &mut self.docs.get_mut(&doc)?.editor;
@@ -67,7 +67,7 @@ impl App {
         })
     }
 
-    fn add_doc(&mut self, path: Option<PathBuf>) -> DocId {
+    pub(crate) fn add_doc(&mut self, path: Option<PathBuf>) -> DocId {
         let id = self.next_doc;
 
         self.next_doc += 1;
@@ -166,9 +166,11 @@ impl App {
 
         self.files = Default::default();
 
-        self.job(Job::List(root.clone()));
+        self.excludes = crate::config::excludes(&root, &self.settings.files_exclude());
 
-        self.job(Job::Scan(root));
+        self.job(Job::List(root.clone(), self.excludes.clone()));
+
+        self.job(Job::Scan(root, self.excludes.clone()));
 
         self.side_view = SideView::Explorer;
 
@@ -213,6 +215,9 @@ impl App {
                 d.path = None;
             }
         }
+
+        // A restored session's unsaved changes and cursors come back now.
+        self.restore_after_load(doc);
     }
 
     /// `workbench.action.files.save`.
@@ -422,8 +427,12 @@ impl App {
         let shown = self.explorer.shown_dirs();
 
         for (path, stamp) in changes {
+            if self.config_changed(&path, stamp) {
+                continue;
+            }
+
             if shown.contains(&path) {
-                self.job(Job::List(path.clone()));
+                self.job(Job::List(path.clone(), self.excludes.clone()));
             }
 
             let ids: Vec<DocId> = self
@@ -596,7 +605,20 @@ impl App {
     }
 
     /// `workbench.action.quit`: asks about unsaved changes first.
+    /// `workbench.action.quit`. With hot exit, unsaved changes are kept for the next start and
+    /// nothing is asked.
     pub fn request_quit(&mut self) {
+        if self.settings.hot_exit() && self.state_file.is_some() {
+            self.finish_quit(true);
+
+            return;
+        }
+
+        self.request_quit_asking();
+    }
+
+    /// Quits, first asking about unsaved changes.
+    pub(crate) fn request_quit_asking(&mut self) {
         let dirty: Vec<String> = self
             .docs
             .values()
@@ -606,7 +628,7 @@ impl App {
 
         let title = match dirty.as_slice() {
             [] => {
-                self.quit = true;
+                self.finish_quit(false);
 
                 return;
             }
@@ -646,7 +668,7 @@ impl App {
             Some((doc, true)) => self.prompt_save_as(doc),
             // Its save failed; the error is in the status bar.
             Some((_, false)) => self.quitting = false,
-            None => self.quit = true,
+            None => self.finish_quit(false),
         }
     }
 
@@ -755,7 +777,7 @@ impl App {
 
                     self.continue_quit();
                 }
-                DONT_SAVE => self.quit = true,
+                DONT_SAVE => self.finish_quit(false),
                 _ => self.cancel_flows(),
             },
             Accept::Trash(path) if choice == "Move to Trash" => {
@@ -769,6 +791,8 @@ impl App {
                 Some(ThemeChoice::Builtin(name)) => {
                     if let Some(theme) = Theme::builtin(name) {
                         self.theme = theme;
+
+                        self.save_theme_setting();
                     }
                 }
                 Some(ThemeChoice::File(path)) => self.job(Job::LoadTheme(path.clone())),
@@ -1065,7 +1089,7 @@ impl App {
 
     pub fn explorer_expand(&mut self) {
         if let Some(dir) = self.explorer.expand() {
-            self.job(Job::List(dir));
+            self.job(Job::List(dir, self.excludes.clone()));
         }
     }
 
@@ -1227,7 +1251,7 @@ impl App {
         relist.dedup();
 
         for dir in relist {
-            self.job(Job::List(dir));
+            self.job(Job::List(dir, self.excludes.clone()));
         }
 
         if let FsOp::Rename(_, to) | FsOp::NewFolder(to) = &op {

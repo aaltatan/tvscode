@@ -12,6 +12,7 @@ pub mod keys;
 pub mod language;
 pub mod search;
 pub mod selection;
+pub mod settings;
 pub mod syntax;
 pub mod text;
 pub mod theme;

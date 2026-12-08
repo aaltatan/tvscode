@@ -85,7 +85,7 @@ impl Editor {
     }
 
     /// `line`, or the nearest visible line before it (`up`) or after it.
-    fn visible_at(&self, line: usize, up: bool) -> usize {
+    pub(super) fn visible_at(&self, line: usize, up: bool) -> usize {
         match self.hidden_interval(line) {
             Some((first, _)) if up => first - 1,
             Some((_, last)) if last < self.last_line() => last + 1,
@@ -111,19 +111,6 @@ impl Editor {
             .sum();
 
         to - from - hidden
-    }
-
-    /// Keeps the view's top on a visible line, and scrolls so the cursor's line is on screen.
-    pub(super) fn scroll_lines_to(&mut self, line: usize) {
-        self.view.top = self.visible_at(self.view.top.min(self.last_line()), true);
-
-        let height = self.view.height;
-
-        if line < self.view.top {
-            self.view.top = line;
-        } else if height > 0 && self.visible_rows_between(self.view.top, line) >= height {
-            self.view.top = self.step_visible(line, -(height as isize - 1));
-        }
     }
 
     /// Moves collapsed folds with an edit; a fold whose lines merged away opens.
@@ -172,6 +159,8 @@ impl Editor {
 
     /// Opens collapsed folds that hide a cursor, as VS Code does when a selection lands inside.
     pub(super) fn reveal_cursors(&mut self) {
+        self.reveal = true;
+
         if self.hidden.is_empty() {
             return;
         }

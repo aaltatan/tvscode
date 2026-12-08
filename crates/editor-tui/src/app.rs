@@ -1,11 +1,12 @@
 //! App state and the dispatcher that routes every key through the keybinding resolver.
 //! File I/O, searches and scans happen on other threads; results arrive as messages.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Instant;
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use editor_core::Rope;
@@ -17,9 +18,11 @@ use editor_core::{
     Buffer, Change, ClipboardData, ContextKeys, Editor, KeyCombo, Registry, SearchRequest,
     SearchResult,
 };
+use ignore::overrides::Override;
 use serde_json::json;
 
 use crate::commands;
+use crate::config;
 use crate::explorer::{self, Child, Explorer};
 use crate::find::{self, Field, FindWidget};
 use crate::input::{self, Keyboard};
@@ -109,6 +112,24 @@ pub enum Msg {
         doc: DocId,
         result: SyntaxResult,
     },
+    /// `settings.json` and the theme it names.
+    SettingsLoaded {
+        result: Result<editor_core::settings::Settings, String>,
+        theme: Option<Result<editor_core::theme::Theme, String>>,
+    },
+    /// The user's `keybindings.json`, for the dispatcher, and its errors.
+    Keybindings {
+        rules: Vec<editor_core::Rule>,
+        errors: Vec<String>,
+    },
+    SettingWritten(Result<(), String>),
+    /// The session and hot-exit backups were written; quitting goes on.
+    SessionSaved(io::Result<()>),
+    /// A hot-exit backup's text, for a restored document.
+    BackupLoaded {
+        doc: DocId,
+        result: io::Result<Buffer>,
+    },
     /// The picker's matcher has new results.
     Tick,
 }
@@ -147,8 +168,9 @@ pub enum Job {
         doc: DocId,
         request: SearchRequest,
     },
-    List(PathBuf),
-    Scan(PathBuf),
+    /// A folder for the explorer, without what `files.exclude` hides.
+    List(PathBuf, Override),
+    Scan(PathBuf, Override),
     Fs(FsOp),
     Find {
         doc: DocId,
@@ -171,6 +193,8 @@ pub enum Job {
         generation: u64,
         root: PathBuf,
         params: Params,
+        /// `files.exclude`.
+        exclude: Vec<String>,
         cancel: Arc<AtomicBool>,
     },
     ReplaceFiles {
@@ -194,6 +218,21 @@ pub enum Job {
         text: Rope,
     },
     ListThemes(PathBuf),
+    LoadSettings {
+        path: PathBuf,
+        config_dir: Option<PathBuf>,
+    },
+    LoadKeybindings(PathBuf),
+    SaveSession(crate::session::SessionWrite),
+    LoadBackup {
+        doc: DocId,
+        path: PathBuf,
+    },
+    WriteSetting {
+        path: PathBuf,
+        key: String,
+        value: String,
+    },
     LoadTheme(PathBuf),
     SaveRecent {
         file: PathBuf,
@@ -238,11 +277,11 @@ impl Job {
                 doc,
                 result: request.run(),
             },
-            Job::List(dir) => Msg::Listed {
-                result: explorer::list_dir(&dir),
+            Job::List(dir, excludes) => Msg::Listed {
+                result: explorer::list_dir(&dir, &excludes),
                 dir,
             },
-            Job::Scan(root) => Msg::Scanned(explorer::scan(&root)),
+            Job::Scan(root, excludes) => Msg::Scanned(explorer::scan(&root, &excludes)),
             Job::Fs(op) => Msg::FsDone {
                 result: op.run(),
                 op,
@@ -283,10 +322,11 @@ impl Job {
                 generation,
                 root,
                 params,
+                exclude,
                 cancel,
             } => Msg::SearchDone {
                 generation,
-                result: search_view::search_files(&root, &params, &cancel, &|file| {
+                result: search_view::search_files(&root, &params, &exclude, &cancel, &|file| {
                     partial(Msg::SearchFile { generation, file });
                 }),
             },
@@ -320,6 +360,22 @@ impl Job {
             },
             Job::ListThemes(dir) => Msg::Themes(state::list_themes(&dir)),
             Job::LoadTheme(path) => Msg::ThemeLoaded(state::load_theme(&path)),
+            Job::LoadSettings { path, config_dir } => {
+                config::load_settings_msg(&path, config_dir.as_deref())
+            }
+            Job::SaveSession(write) => Msg::SessionSaved(write.run()),
+            Job::LoadBackup { doc, path } => Msg::BackupLoaded {
+                doc,
+                result: Buffer::load(&path),
+            },
+            Job::LoadKeybindings(path) => {
+                let (rules, errors) = config::read_keybindings(&path);
+
+                Msg::Keybindings { rules, errors }
+            }
+            Job::WriteSetting { path, key, value } => {
+                Msg::SettingWritten(config::write_setting(&path, &key, &value))
+            }
             Job::Syntax { doc, request } => Msg::Syntax {
                 doc,
                 result: request.run(&|result| partial(Msg::Syntax { doc, result })),
@@ -417,6 +473,13 @@ pub struct Doc {
     pub(crate) close_after_save: bool,
     /// The user chose not to save: close without asking again.
     pub(crate) discard: bool,
+    /// `editor.action.toggleWordWrap` flipped wrapping for this document.
+    pub wrap_toggled: bool,
+    /// The language whose settings were last applied; `None` to apply them again.
+    pub(crate) configured: Option<&'static str>,
+    /// A hot-exit backup to load once the file has, and tab views to bring back after.
+    pub(crate) backup: Option<PathBuf>,
+    pub(crate) restore_views: Vec<crate::session::ViewRestore>,
 }
 
 impl Doc {
@@ -432,6 +495,10 @@ impl Doc {
             conflict: false,
             close_after_save: false,
             discard: false,
+            wrap_toggled: false,
+            configured: None,
+            backup: None,
+            restore_views: Vec::new(),
         }
     }
 
@@ -490,6 +557,21 @@ pub struct App {
     pub theme: editor_core::theme::Theme,
     /// User configuration: themes live in its `themes` folder.
     pub config_dir: Option<PathBuf>,
+    /// `settings.json`, and the globs of its `files.exclude` for the open folder.
+    pub settings: editor_core::settings::Settings,
+    pub(crate) excludes: Override,
+    /// Config files as last read, to tell real changes from the watcher's first report.
+    pub(crate) config_stamps: HashMap<PathBuf, Stamp>,
+    /// When `files.autoSave: afterDelay` saves next, and the edits that set it.
+    pub(crate) autosave_at: Option<Instant>,
+    pub(crate) autosave_seen: Vec<(DocId, u64)>,
+    /// The active document and focus at the last change, for `onFocusChange`.
+    pub(crate) last_focus: Option<(Option<DocId>, Focus)>,
+    /// Where the last frame drew things, and the mouse gesture in progress.
+    pub(crate) hits: crate::mouse::HitMap,
+    pub(crate) mouse: crate::mouse::MouseState,
+    /// Writing the session before quitting.
+    pub(crate) saving_session: bool,
     pub(crate) recent_files: Vec<PathBuf>,
     pub(crate) recent_commands: Vec<&'static str>,
     /// Where recent files are kept between runs; `None` keeps them in memory only.
@@ -551,6 +633,15 @@ impl App {
             palette: Vec::new(),
             theme: editor_core::theme::Theme::default(),
             config_dir: None,
+            settings: Default::default(),
+            excludes: Override::empty(),
+            config_stamps: HashMap::new(),
+            autosave_at: None,
+            autosave_seen: Vec::new(),
+            last_focus: None,
+            hits: Default::default(),
+            mouse: Default::default(),
+            saving_session: false,
             recent_files: Vec::new(),
             recent_commands: Vec::new(),
             state_file: None,
@@ -660,7 +751,11 @@ impl App {
             Msg::RecentLoaded { key, files } => self.recent_loaded(key, files),
             Msg::Symbols { doc, symbols } => self.symbols_listed(doc, symbols),
             Msg::Themes(themes) => self.themes_listed(themes),
-            Msg::ThemeLoaded(Ok(theme)) => self.theme = theme,
+            Msg::ThemeLoaded(Ok(theme)) => {
+                self.theme = theme;
+
+                self.save_theme_setting();
+            }
             Msg::ThemeLoaded(Err(e)) => self.status = e,
             Msg::Syntax { doc, result } => {
                 if let Some(d) = self.docs.get_mut(&doc) {
@@ -670,6 +765,13 @@ impl App {
                 // Go to Symbol waits for the first parse.
                 self.request_symbols();
             }
+            Msg::SettingsLoaded { result, theme } => self.settings_loaded(result, theme),
+            // The event loop gives these to the dispatcher.
+            Msg::Keybindings { .. } => {}
+            Msg::SettingWritten(Err(e)) => self.status = format!("Cannot write settings: {e}"),
+            Msg::SettingWritten(Ok(())) => {}
+            Msg::SessionSaved(result) => self.session_saved(result),
+            Msg::BackupLoaded { doc, result } => self.backup_loaded(doc, result),
             Msg::Tick => {
                 if let Some(p) = &mut self.picker {
                     p.tick(0);
@@ -696,6 +798,10 @@ impl App {
     /// Starts searches whose inputs changed, and selects a match waiting for its document.
     pub(crate) fn after_change(&mut self) {
         self.update_find();
+
+        self.configure_docs();
+
+        self.auto_save_check();
 
         self.request_syntax();
 
@@ -1028,6 +1134,12 @@ impl App {
             .values()
             .filter_map(|d| d.path.clone())
             .chain(self.explorer.shown_dirs())
+            .chain(
+                [config::SETTINGS, config::KEYBINDINGS]
+                    .map(|f| self.config_file(f))
+                    .into_iter()
+                    .flatten(),
+            )
             .collect();
 
         paths.sort();
@@ -1065,6 +1177,29 @@ impl Dispatcher {
 
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
+    }
+
+    /// Layers the user's `keybindings.json` on the defaults, replacing the previous user layer.
+    pub fn set_user_rules(
+        &mut self,
+        app: &mut App,
+        rules: Vec<editor_core::Rule>,
+        errors: &[String],
+    ) {
+        let mut layers = default_layers();
+
+        layers.push(rules);
+
+        self.keymap = Keymap::new(layers);
+
+        self.pending.clear();
+
+        // Key labels in the palette follow the new bindings.
+        app.palette.clear();
+
+        if let Some(e) = errors.first() {
+            app.status = format!("keybindings.json: {e}");
+        }
     }
 
     pub fn registry(&self) -> &Registry<App> {
@@ -2505,6 +2640,567 @@ mod tests {
             app.theme.token("keyword"),
             Some(editor_core::theme::Rgb(0xff, 0, 0))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Runs effects like `settle`, giving keybinding reloads to the dispatcher as the event
+    /// loop does.
+    fn settle_with(d: &mut Dispatcher, app: &mut App) {
+        loop {
+            let jobs: Vec<Job> = app
+                .take_effects()
+                .into_iter()
+                .filter_map(|e| match e {
+                    Effect::Job(job) => Some(job),
+                    _ => None,
+                })
+                .collect();
+
+            if jobs.is_empty() {
+                return;
+            }
+
+            for job in jobs {
+                match job.run(&|_| {}) {
+                    Msg::Keybindings { rules, errors } => d.set_user_rules(app, rules, &errors),
+                    msg => app.handle(msg),
+                }
+            }
+        }
+    }
+
+    /// The watcher saw `path` change.
+    fn touched(app: &mut App, path: &Path) {
+        app.handle(Msg::Changed(vec![(path.to_path_buf(), watch::stamp(path))]));
+    }
+
+    #[test]
+    fn settings_apply_per_language_and_reload() {
+        let dir = temp_dir("settings");
+
+        let settings = dir.join("settings.json");
+
+        fs::write(
+            &settings,
+            r#"{
+                // VS Code's own settings file loads unchanged.
+                "editor.tabSize": 2,
+                "editor.detectIndentation": false,
+                "[rust]": { "editor.tabSize": 8, "editor.insertSpaces": false },
+                "workbench.colorTheme": "Default Light+",
+                "editor.fontFamily": "ignored",
+            }"#,
+        )
+        .unwrap();
+
+        let mut app = App::new();
+
+        app.config_dir = Some(dir.clone());
+
+        app.load_settings_now();
+
+        assert_eq!(app.theme.name, "Light+");
+
+        let mut d = Dispatcher::with_defaults();
+
+        let txt = open(&mut app, "a.txt", "x", false);
+
+        let rs = open(&mut app, "b.rs", "fn f() {}", false);
+
+        settle_with(&mut d, &mut app);
+
+        let indent = |app: &App, doc: DocId| {
+            let e = &app.docs[&doc].editor;
+
+            (e.tab_size, e.insert_spaces)
+        };
+
+        assert_eq!(indent(&app, txt), (2, true));
+
+        assert_eq!(indent(&app, rs), (8, false));
+
+        // The watcher's first report of a file just read changes nothing.
+        touched(&mut app, &settings);
+
+        assert!(
+            app.take_effects()
+                .iter()
+                .all(|e| !matches!(e, Effect::Job(_)))
+        );
+
+        fs::write(
+            &settings,
+            r#"{ "editor.tabSize": 3, "editor.detectIndentation": false }"#,
+        )
+        .unwrap();
+
+        touched(&mut app, &settings);
+
+        settle_with(&mut d, &mut app);
+
+        assert_eq!(indent(&app, txt), (3, true));
+
+        assert_eq!(indent(&app, rs), (3, true));
+
+        // A broken file is reported and the last good settings stay.
+        fs::write(&settings, "{ \"editor.tabSize\": ").unwrap();
+
+        touched(&mut app, &settings);
+
+        settle_with(&mut d, &mut app);
+
+        assert!(app.status.contains("settings.json"), "{}", app.status);
+
+        assert_eq!(indent(&app, txt), (3, true));
+
+        // Picking a theme writes it to settings.json, keeping the rest.
+        fs::write(&settings, "{\n    // mine\n    \"editor.tabSize\": 3\n}").unwrap();
+
+        d.run(&mut app, "workbench.action.selectTheme", None);
+
+        settle_with(&mut d, &mut app);
+
+        press(
+            &mut d,
+            &mut app,
+            &[plain(KeyCode::Up), plain(KeyCode::Enter)],
+        );
+
+        settle_with(&mut d, &mut app);
+
+        assert_eq!(app.theme.name, "Dark+");
+
+        let written = fs::read_to_string(&settings).unwrap();
+
+        assert!(written.contains("// mine"), "{written}");
+
+        assert!(
+            written.contains("\"workbench.colorTheme\": \"Default Dark+\""),
+            "{written}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_keybindings_layer_on_the_defaults_and_reload() {
+        let dir = temp_dir("keybindings");
+
+        let file = dir.join("keybindings.json");
+
+        fs::write(
+            &file,
+            r#"[
+                { "key": "ctrl+alt+u", "command": "editor.action.transformToUppercase" },
+                { "key": "ctrl+d", "command": "-editor.action.addSelectionToNextFindMatch" },
+            ]"#,
+        )
+        .unwrap();
+
+        let mut app = loaded_app("ab");
+
+        app.config_dir = Some(dir.clone());
+
+        let mut d = Dispatcher::with_defaults();
+
+        // The watcher reports the file when it first sees it.
+        touched(&mut app, &file);
+
+        settle_with(&mut d, &mut app);
+
+        let mods = KeyModifiers::CONTROL | KeyModifiers::ALT;
+
+        d.run(&mut app, "editor.action.selectAll", None);
+
+        press(&mut d, &mut app, &[key(KeyCode::Char('u'), mods)]);
+
+        assert_eq!(text(&app), "AB");
+
+        assert!(!d.keymap().bindings().iter().any(|b| {
+            b.command == "editor.action.addSelectionToNextFindMatch"
+                && b.keys
+                    .as_ref()
+                    .is_some_and(|k| k.len() == 1 && k[0] == KeyCombo::parse("ctrl+d").unwrap())
+        }));
+
+        // Errors are reported; good entries still load.
+        fs::write(
+            &file,
+            r#"[ { "key": "ctrl+alt+u", "command": "editor.action.transformToLowercase" }, { "command": 3 } ]"#,
+        )
+        .unwrap();
+
+        touched(&mut app, &file);
+
+        settle_with(&mut d, &mut app);
+
+        assert!(app.status.starts_with("keybindings.json"), "{}", app.status);
+
+        press(&mut d, &mut app, &[key(KeyCode::Char('u'), mods)]);
+
+        assert_eq!(text(&app), "ab");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_after_delay_and_files_exclude() {
+        let dir = temp_dir("autosave");
+
+        let config = dir.join("config");
+
+        fs::create_dir_all(&config).unwrap();
+
+        fs::write(
+            config.join("settings.json"),
+            r#"{ "files.autoSave": "afterDelay", "files.autoSaveDelay": 1, "files.exclude": { "**/*.log": true } }"#,
+        )
+        .unwrap();
+
+        let root = dir.join("project");
+
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join("a.txt"), "a").unwrap();
+
+        fs::write(root.join("b.log"), "b").unwrap();
+
+        let mut app = App::new();
+
+        app.config_dir = Some(config);
+
+        app.load_settings_now();
+
+        app.open_folder(root.clone());
+
+        let mut d = Dispatcher::with_defaults();
+
+        settle_with(&mut d, &mut app);
+
+        let names: Vec<String> = (0..app.explorer.len())
+            .filter_map(|i| app.explorer.row(i))
+            .map(|r| r.name)
+            .collect();
+
+        assert_eq!(names, ["a.txt"]);
+
+        assert_eq!(*app.files, [root.join("a.txt")]);
+
+        app.open_file(root.join("a.txt"), false, true);
+
+        settle_with(&mut d, &mut app);
+
+        assert_eq!(app.deadline(), None);
+
+        type_str(&mut d, &mut app, "x");
+
+        assert!(app.deadline().is_some());
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+
+        app.timer();
+
+        settle_with(&mut d, &mut app);
+
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "xa");
+
+        assert_eq!(app.deadline(), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn mouse_at(
+        kind: crossterm::event::MouseEventKind,
+        x: u16,
+        y: u16,
+        mods: KeyModifiers,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: mods,
+        }
+    }
+
+    fn draw(app: &mut App) {
+        let mut screen = crate::grid::Screen::new(60, 12);
+
+        crate::render::draw(app, &mut screen, &mut io::sink()).unwrap();
+    }
+
+    fn render_selection(app: &App) -> String {
+        let e = app.active_editor().unwrap();
+
+        let ranges: Vec<(usize, usize)> = e
+            .selection()
+            .ranges()
+            .iter()
+            .map(|r| (r.anchor, r.head))
+            .collect();
+
+        format!("{ranges:?}")
+    }
+
+    #[test]
+    fn mouse_clicks_drags_and_scrolls_the_text() {
+        use crossterm::event::{MouseButton, MouseEventKind as K};
+
+        let text: String = (0..40).map(|i| format!("word{i} other\n")).collect();
+
+        let mut app = loaded_app(&text);
+
+        let mut d = Dispatcher::with_defaults();
+
+        draw(&mut app);
+
+        let g = app.hits.groups[0].clone();
+
+        // The first text cell.
+        let (x0, y0) = (g.text.x + g.gutter, g.text.y);
+
+        let none = KeyModifiers::NONE;
+
+        let click = |d: &mut Dispatcher, app: &mut App, x: u16, y: u16, mods| {
+            d.handle_mouse(app, mouse_at(K::Down(MouseButton::Left), x, y, mods));
+
+            d.handle_mouse(app, mouse_at(K::Up(MouseButton::Left), x, y, mods));
+        };
+
+        // "word1 other" starts at 12: a click puts the cursor before "other".
+        click(&mut d, &mut app, x0 + 6, y0 + 1, none);
+
+        assert_eq!(cursor(&app), (1, 6));
+
+        // A second click on the same cell selects the word; a third, the line.
+        click(&mut d, &mut app, x0 + 6, y0 + 1, none);
+
+        assert_eq!(render_selection(&app), "[(18, 23)]");
+
+        click(&mut d, &mut app, x0 + 6, y0 + 1, none);
+
+        assert_eq!(render_selection(&app), "[(12, 24)]");
+
+        // Past the line's end, a click lands at its end; dragging selects.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Down(MouseButton::Left), x0 + 30, y0, none),
+        );
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Drag(MouseButton::Left), x0 + 2, y0 + 2, none),
+        );
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Up(MouseButton::Left), x0 + 2, y0 + 2, none),
+        );
+
+        assert_eq!(render_selection(&app), "[(11, 26)]");
+
+        // Alt+click adds a cursor.
+        click(&mut d, &mut app, x0, y0 + 3, KeyModifiers::ALT);
+
+        assert_eq!(app.active_editor().unwrap().selection().ranges().len(), 2);
+
+        // The wheel scrolls the view and leaves the cursors.
+        draw(&mut app);
+
+        d.handle_mouse(&mut app, mouse_at(K::ScrollDown, x0, y0, none));
+
+        draw(&mut app);
+
+        assert_eq!(app.active_editor().unwrap().view.top, 3);
+
+        assert_eq!(app.active_editor().unwrap().selection().ranges().len(), 2);
+
+        // A click on a line number selects the line.
+        click(&mut d, &mut app, g.text.x, y0, none);
+
+        assert_eq!(cursor(&app), (4, 0));
+
+        assert_eq!(render_selection(&app), "[(36, 48)]");
+    }
+
+    #[test]
+    fn mouse_on_tabs_and_split_dividers() {
+        use crossterm::event::{MouseButton, MouseEventKind as K};
+
+        let mut app = loaded_app("a");
+
+        open(&mut app, "second.txt", "b", false);
+
+        let mut d = Dispatcher::with_defaults();
+
+        draw(&mut app);
+
+        let (start, _, index) = app.hits.groups[0].tabs[0];
+
+        assert_eq!(index, 0);
+
+        let none = KeyModifiers::NONE;
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Down(MouseButton::Left), start + 1, 0, none),
+        );
+
+        assert_eq!(text(&app), "a");
+
+        // Split, then drag the divider between the groups to the right.
+        press(&mut d, &mut app, &[primary('\\')]);
+
+        draw(&mut app);
+
+        let left = app.hits.groups[0].rect;
+
+        let divider = left.x + left.width;
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Down(MouseButton::Left), divider, 3, none),
+        );
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Drag(MouseButton::Left), divider + 10, 3, none),
+        );
+
+        d.handle_mouse(
+            &mut app,
+            mouse_at(K::Up(MouseButton::Left), divider + 10, 3, none),
+        );
+
+        draw(&mut app);
+
+        assert_eq!(app.hits.groups[0].rect.width, left.width + 10);
+
+        // A middle click closes a tab.
+        let tabs = app.hits.groups[0].tabs.len();
+
+        let (x, _, _) = app.hits.groups[0].tabs[0];
+
+        d.handle_mouse(&mut app, mouse_at(K::Down(MouseButton::Middle), x, 0, none));
+
+        draw(&mut app);
+
+        assert_eq!(app.hits.groups[0].tabs.len(), tabs - 1);
+    }
+
+    #[test]
+    fn session_and_hot_exit_survive_a_restart() {
+        let dir = temp_dir("session");
+
+        let root = dir.join("project");
+
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join("a.txt"), "alpha\nbeta\n").unwrap();
+
+        fs::write(root.join("b.txt"), "bee").unwrap();
+
+        let state = dir.join("state/recent.json");
+
+        let start = || {
+            let mut app = App::new();
+
+            app.state_file = Some(state.clone());
+
+            app.open_folder(root.clone());
+
+            app
+        };
+
+        let mut d = Dispatcher::with_defaults();
+
+        let mut app = start();
+
+        app.open_file(root.join("a.txt"), false, true);
+
+        settle_with(&mut d, &mut app);
+
+        press(&mut d, &mut app, &[plain(KeyCode::Down)]);
+
+        // b.txt in a group to the right, edited and not saved.
+        press(&mut d, &mut app, &[primary('\\')]);
+
+        app.open_file(root.join("b.txt"), false, true);
+
+        settle_with(&mut d, &mut app);
+
+        type_str(&mut d, &mut app, "X");
+
+        // An untitled file with text comes back; an empty one does not.
+        d.run(&mut app, "workbench.action.files.newUntitledFile", None);
+
+        type_str(&mut d, &mut app, "draft");
+
+        d.run(&mut app, "workbench.action.files.newUntitledFile", None);
+
+        // Quitting asks nothing: the unsaved text is backed up.
+        d.run(&mut app, "workbench.action.quit", None);
+
+        assert!(app.quick_input.is_none());
+
+        settle_with(&mut d, &mut app);
+
+        assert!(app.quit);
+
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "bee");
+
+        let mut app = start();
+
+        assert!(app.restore_session_now());
+
+        settle_with(&mut d, &mut app);
+
+        assert_eq!(app.layout.groups().len(), 2);
+
+        let docs: Vec<(String, String, bool)> = app
+            .docs
+            .values()
+            .map(|d| (d.name(), d.editor.text().to_string(), d.editor.is_dirty()))
+            .collect();
+
+        assert_eq!(
+            docs,
+            [
+                ("a.txt".into(), "alpha\nbeta\n".into(), false),
+                ("b.txt".into(), "Xbee".into(), true),
+                ("Untitled-1".into(), "draft".into(), true),
+            ]
+        );
+
+        // Cursors come back, and undo returns to the file on disk.
+        let a = app.docs.values().find(|d| d.name() == "a.txt").unwrap();
+
+        assert_eq!(a.editor.selection().primary().head, 6);
+
+        let right = app.active_group;
+
+        d.run(&mut app, "workbench.action.focusFirstEditorGroup", None);
+
+        assert_ne!(app.active_group, right);
+
+        assert_eq!(cursor(&app), (1, 0));
+
+        d.run(&mut app, "workbench.action.focusSecondEditorGroup", None);
+
+        let b = app
+            .active_group()
+            .and_then(|g| g.tabs.iter().find(|t| app.docs[&t.doc].name() == "b.txt"))
+            .map(|t| t.doc)
+            .unwrap();
+
+        app.docs.get_mut(&b).unwrap().editor.undo().unwrap();
+
+        assert_eq!(app.docs[&b].editor.text().to_string(), "bee");
+
+        assert!(!app.docs[&b].editor.is_dirty());
 
         let _ = fs::remove_dir_all(&dir);
     }

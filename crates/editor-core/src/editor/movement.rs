@@ -37,7 +37,7 @@ impl Editor {
     pub fn cursor_page_up(&mut self, select: bool) {
         let lines = self.page_lines();
 
-        self.view.top = self.step_visible(self.view.top, -(lines as isize));
+        (self.view.top, self.view.top_row) = self.step_row(self.top_row(), -(lines as isize)).0;
 
         self.move_each(select, |e, r| e.vertical(r, -(lines as isize), select));
     }
@@ -45,7 +45,7 @@ impl Editor {
     pub fn cursor_page_down(&mut self, select: bool) {
         let lines = self.page_lines();
 
-        self.view.top = self.step_visible(self.view.top, lines as isize);
+        (self.view.top, self.view.top_row) = self.step_row(self.top_row(), lines as isize).0;
 
         self.move_each(select, |e, r| e.vertical(r, lines as isize, select));
     }
@@ -100,11 +100,7 @@ impl Editor {
     pub(super) fn word_start_left(&self, pos: usize, skip_lone_separator: bool) -> usize {
         let line = self.line_of(pos);
 
-        let start = self.line_start(line);
-
-        let col = pos - start;
-
-        if col == 0 {
+        if pos == self.line_start(line) {
             return if line == 0 {
                 0
             } else {
@@ -112,7 +108,9 @@ impl Editor {
             };
         }
 
-        let chars: Vec<char> = self.content(line).chars().collect();
+        let (start, chars) = self.word_window(pos);
+
+        let col = pos - start;
 
         let words = words::words(&chars);
 
@@ -130,19 +128,17 @@ impl Editor {
     pub(super) fn word_end_right(&self, pos: usize) -> usize {
         let line = self.line_of(pos);
 
-        let start = self.line_start(line);
-
-        let chars: Vec<char> = self.content(line).chars().collect();
-
-        let col = pos - start;
-
-        if col >= chars.len() {
+        if pos >= self.line_end(line) {
             return if line < self.last_line() {
                 self.line_start(line + 1)
             } else {
                 pos
             };
         }
+
+        let (start, chars) = self.word_window(pos);
+
+        let col = pos - start;
 
         let words = words::words(&chars);
 
@@ -188,18 +184,19 @@ impl Editor {
         let mut primary = 0;
 
         for line in from..=to {
-            let content = self.content(line);
+            let content = text::line_content(self.text(), line);
 
-            let width = text::visual_col(&content, usize::MAX, self.tab_size);
+            // Lines too short to reach the box are skipped, except the head's line. The walk stops
+            // at the box, so long lines cost no more than short ones.
+            let (reached, col) = text::advance(content, usize::MAX, low, self.tab_size);
 
-            // Lines too short to reach the box are skipped, except the head's line.
-            if width < low && line != state.head.0 {
+            if reached == content.len_chars() && col < low && line != state.head.0 {
                 continue;
             }
 
             let start = self.line_start(line);
 
-            let pos = |col| start + text::char_at_col(&content, col, self.tab_size);
+            let pos = |col| start + text::char_at_col(content, col, self.tab_size);
 
             if line == state.head.0 {
                 primary = ranges.len();
@@ -223,6 +220,8 @@ impl Editor {
         if let Some(previous) = self.cursor_undo.pop() {
             let current = std::mem::replace(&mut self.selection, previous);
 
+            self.reveal = true;
+
             self.cursor_redo.push(current);
         }
     }
@@ -230,6 +229,8 @@ impl Editor {
     pub fn cursor_redo(&mut self) {
         if let Some(next) = self.cursor_redo.pop() {
             let current = std::mem::replace(&mut self.selection, next);
+
+            self.reveal = true;
 
             self.cursor_undo.push(current);
         }
@@ -259,53 +260,5 @@ impl Editor {
             .collect();
 
         self.select(Selection::new(ranges, self.selection.primary_index()));
-    }
-
-    /// VS Code: without shift, a selection moves from its start going up and its end going down.
-    pub(super) fn vertical(&self, r: &Range, lines: isize, select: bool) -> (usize, Option<usize>) {
-        let from = match (select || r.is_empty(), lines < 0) {
-            (true, _) => r.head,
-            (false, true) => r.start(),
-            (false, false) => r.end(),
-        };
-
-        let goal = r.goal.unwrap_or_else(|| self.visual_col(from));
-
-        let line = self.line_of(from);
-
-        // Folded lines are skipped; at the first or last visible line, to its start or end.
-        if !self.hidden.is_empty() {
-            let target = self.step_visible(line, lines);
-
-            if target == line && lines != 0 {
-                let edge = if lines < 0 {
-                    self.line_start(line)
-                } else {
-                    self.line_end(line)
-                };
-
-                return (edge, None);
-            }
-
-            let col = text::char_at_col(&self.content(target), goal, self.tab_size);
-
-            return (self.line_start(target) + col, Some(goal));
-        }
-
-        let target = line as isize + lines;
-
-        if target < 0 {
-            return (0, None);
-        }
-
-        if target as usize > self.last_line() {
-            return (self.text().len_chars(), None);
-        }
-
-        let target = target as usize;
-
-        let col = text::char_at_col(&self.content(target), goal, self.tab_size);
-
-        (self.line_start(target) + col, Some(goal))
     }
 }

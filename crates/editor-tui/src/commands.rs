@@ -417,6 +417,7 @@ const WORKBENCH: &[(&str, Handler)] = &[
     ("tvscode.focusPreviousInput", |app| next_input(app, false)),
     // Navigation history.
     ("workbench.action.selectTheme", App::select_theme),
+    ("editor.action.toggleWordWrap", App::toggle_word_wrap),
     ("workbench.action.navigateBack", |app| app.navigate(true)),
     ("workbench.action.navigateForward", |app| {
         app.navigate(false)

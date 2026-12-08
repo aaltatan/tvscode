@@ -88,6 +88,23 @@ pub const EDITOR_COMMANDS: &[(&str, EditorFn)] = &[
     ("cursorColumnSelectPageDown", |e, _| {
         ok(e.column_select_page(true))
     }),
+    // Mouse gestures, with a `{"position": {"lineNumber", "column"}}` argument (1-based).
+    ("_moveTo", |e, a| ok(e.move_to(at(e, a)?))),
+    ("_moveToSelect", |e, a| ok(e.move_to_select(at(e, a)?))),
+    ("_createCursor", |e, a| ok(e.create_cursor(at(e, a)?))),
+    ("_wordSelect", |e, a| ok(e.word_select(at(e, a)?))),
+    ("_wordSelectDrag", |e, a| {
+        ok(e.unit_select_drag(at(e, a)?, false))
+    }),
+    ("_lineSelect", |e, a| ok(e.line_select(at(e, a)?))),
+    ("_lineSelectDrag", |e, a| {
+        ok(e.unit_select_drag(at(e, a)?, true))
+    }),
+    ("editorScroll", editor_scroll),
+    ("scrollLineUp", |e, _| ok(e.scroll_rows(-1))),
+    ("scrollLineDown", |e, _| ok(e.scroll_rows(1))),
+    ("scrollPageUp", |e, _| ok(e.scroll_pages(-1))),
+    ("scrollPageDown", |e, _| ok(e.scroll_pages(1))),
     ("cursorUndo", |e, _| ok(e.cursor_undo())),
     ("cursorRedo", |e, _| ok(e.cursor_redo())),
     ("undo", |e, _| e.undo()),
@@ -208,6 +225,43 @@ pub const EDITOR_COMMANDS: &[(&str, EditorFn)] = &[
     }),
     ("cancelSelection", |e, _| ok(e.cancel_selection())),
 ];
+
+/// The `position` argument of a mouse command.
+fn at(e: &Editor, args: Option<&Value>) -> Result<usize, String> {
+    let position = args.and_then(|a| a.get("position"));
+
+    let get = |key| {
+        position
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+    };
+
+    match (get("lineNumber"), get("column")) {
+        (Some(line), Some(column)) => Ok(e.position(line, column)),
+        _ => Err("needs a {\"position\": {\"lineNumber\", \"column\"}} argument".into()),
+    }
+}
+
+/// `editorScroll` with VS Code's `{"to": "up"|"down", "by": "line"|"page", "value": n}`.
+fn editor_scroll(e: &mut Editor, args: Option<&Value>) -> Result<(), String> {
+    let get = |key| args.and_then(|a| a.get(key));
+
+    let value = get("value").and_then(Value::as_i64).unwrap_or(1) as isize;
+
+    let value = match get("to").and_then(Value::as_str) {
+        Some("up") => -value,
+        Some("down") => value,
+        _ => return Err("editorScroll needs \"to\": \"up\" or \"down\"".into()),
+    };
+
+    match get("by").and_then(Value::as_str) {
+        Some("page" | "halfPage") => e.scroll_pages(value),
+        _ => e.scroll_rows(value),
+    }
+
+    Ok(())
+}
 
 fn ok(_: ()) -> Result<(), String> {
     Ok(())

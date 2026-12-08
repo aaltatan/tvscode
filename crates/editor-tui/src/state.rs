@@ -110,18 +110,28 @@ pub fn load_recent(file: &Path, key: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Saves the recent files for `key`, keeping other folders' lists. Writes a temporary file and
-/// renames it, so a crash never leaves half a file.
+/// Saves the recent files for `key`, keeping other folders' lists.
 pub fn save_recent(file: &Path, key: &str, recent: &[PathBuf]) -> io::Result<()> {
-    let mut map = read(file);
-
     let list = recent
         .iter()
         .take(RECENT_LIMIT)
         .map(|p| Value::String(p.to_string_lossy().into_owned()))
         .collect();
 
-    map.insert(key.to_string(), Value::Array(list));
+    save_entry(file, key, Value::Array(list))
+}
+
+/// The value kept for `key` in a state file.
+pub fn load_entry(file: &Path, key: &str) -> Option<Value> {
+    read(file).remove(key)
+}
+
+/// Keeps `value` for `key` in a state file, with the other keys. Writes a temporary file and
+/// renames it, so a crash never leaves half a file.
+pub fn save_entry(file: &Path, key: &str, value: Value) -> io::Result<()> {
+    let mut map = read(file);
+
+    map.insert(key.to_string(), value);
 
     if let Some(dir) = file.parent() {
         fs::create_dir_all(dir)?;

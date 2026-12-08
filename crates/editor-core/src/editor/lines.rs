@@ -417,6 +417,21 @@ impl Editor {
         self.transact(EditKind::Other, changes, |e, c| e.mapped_selection(c))
     }
 
+    /// `files.insertFinalNewline`: ends a non-empty document with a line break.
+    pub fn insert_final_newline(&mut self) -> Result<(), String> {
+        let len = self.text().len_chars();
+
+        if len == 0 || matches!(self.text().char(len - 1), '\n' | '\r') {
+            return Ok(());
+        }
+
+        let eol = self.eol();
+
+        self.transact(EditKind::Other, vec![span(len, len, eol)], |e, c| {
+            e.mapped_selection(c)
+        })
+    }
+
     /// Sorts the lines of each selection. A single cursor or one-line selection sorts the document.
     pub fn sort_lines(&mut self, descending: bool) -> Result<(), String> {
         let mut blocks = self.line_blocks();

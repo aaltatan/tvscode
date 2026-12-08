@@ -21,6 +21,7 @@ pub const TITLES: &[(&str, &str)] = &[
     ("workbench.action.showCommands", "Show All Commands"),
     ("workbench.action.gotoLine", "Go to Line/Column..."),
     ("workbench.action.selectTheme", "Preferences: Color Theme"),
+    ("editor.action.toggleWordWrap", "View: Toggle Word Wrap"),
     ("editor.action.jumpToBracket", "Go to Bracket"),
     ("workbench.action.navigateBack", "Go Back"),
     ("workbench.action.navigateForward", "Go Forward"),

@@ -3,16 +3,19 @@
 pub mod app;
 pub mod clipboard;
 mod commands;
+pub mod config;
 pub mod explorer;
 pub mod find;
 mod go;
 pub mod grid;
 pub mod input;
 pub mod layout;
+pub mod mouse;
 pub mod picker;
 pub mod quick_input;
 pub mod render;
 pub mod search_view;
+pub mod session;
 pub mod state;
 pub mod tabs;
 mod titles;
@@ -25,8 +28,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossterm::cursor::{self, SetCursorStyle};
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::{execute, terminal};
 
@@ -59,6 +63,8 @@ impl TerminalGuard {
             stdout,
             terminal::EnterAlternateScreen,
             EnableBracketedPaste,
+            EnableFocusChange,
+            EnableMouseCapture,
             SetCursorStyle::SteadyBar
         )?;
 
@@ -97,6 +103,8 @@ pub fn restore_terminal() {
         stdout,
         SetCursorStyle::DefaultUserShape,
         DisableBracketedPaste,
+        DisableFocusChange,
+        DisableMouseCapture,
         cursor::Show,
         terminal::LeaveAlternateScreen
     );

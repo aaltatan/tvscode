@@ -101,6 +101,17 @@ impl Layout {
         resize(&mut self.root, group, delta);
     }
 
+    /// The tree as JSON, for session restore: a group ID, or
+    /// `{"axis": "horizontal"|"vertical", "children": [[node, weight], ...]}`.
+    pub fn to_json(&self) -> serde_json::Value {
+        node_json(&self.root)
+    }
+
+    /// A layout from `to_json`, or `None` when it is not one.
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        node_from(value).map(|root| Self { root })
+    }
+
     /// Each group's area. Side-by-side groups leave one column between them for a divider.
     pub fn rects(&self, area: Rect) -> Vec<(GroupId, Rect)> {
         let mut out = Vec::new();
@@ -154,6 +165,46 @@ impl Layout {
             .min()
             .map(|(_, _, g)| g)
     }
+}
+
+fn node_json(node: &Node) -> serde_json::Value {
+    match node {
+        Node::Group(g) => serde_json::json!(g),
+        Node::Split(axis, children) => serde_json::json!({
+            "axis": if *axis == Axis::Horizontal { "horizontal" } else { "vertical" },
+            "children": children
+                .iter()
+                .map(|(c, w)| serde_json::json!([node_json(c), w]))
+                .collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn node_from(value: &serde_json::Value) -> Option<Node> {
+    if let Some(g) = value.as_u64() {
+        return Some(Node::Group(GroupId::try_from(g).ok()?));
+    }
+
+    let axis = match value.get("axis")?.as_str()? {
+        "horizontal" => Axis::Horizontal,
+        "vertical" => Axis::Vertical,
+        _ => return None,
+    };
+
+    let children = value
+        .get("children")?
+        .as_array()?
+        .iter()
+        .map(|pair| {
+            let node = node_from(pair.get(0)?)?;
+
+            let weight = pair.get(1)?.as_f64()? as f32;
+
+            (weight > 0.0).then_some((node, weight))
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    (children.len() >= 2).then_some(Node::Split(axis, children))
 }
 
 fn collect(node: &Node, out: &mut Vec<GroupId>) {
@@ -334,6 +385,28 @@ fn place(node: &Node, area: Rect, out: &mut Vec<(GroupId, Rect)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_round_trip() {
+        let mut layout = Layout::new(1);
+
+        layout.split(1, 2, Direction::Right);
+
+        layout.split(2, 3, Direction::Down);
+
+        layout.resize(1, 0.2);
+
+        let back = Layout::from_json(&layout.to_json()).unwrap();
+
+        assert_eq!(back.rects(AREA), layout.rects(AREA));
+
+        assert!(Layout::from_json(&serde_json::json!({"axis": "x"})).is_none());
+
+        assert!(
+            Layout::from_json(&serde_json::json!({"axis": "vertical", "children": [[1, 1.0]]}))
+                .is_none()
+        );
+    }
 
     const AREA: Rect = Rect {
         x: 0,

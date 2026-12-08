@@ -160,15 +160,15 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** ready for daily use.
 
-- [ ] `settings.json` in VS Code's format for the supported subset (`editor.tabSize`, `editor.insertSpaces`, `editor.wordWrap`, `files.autoSave`, `files.exclude`, and so on), with per-language overrides
-- [ ] User `keybindings.json` loaded from the config directory, live reload on change
-- [ ] Mouse: click, drag select, double and triple click, scroll, `Alt+Click` cursors, tab and explorer clicks, split resize
-- [ ] Word wrap
-- [ ] Very long line handling
-- [ ] Session restore: open files, layout, cursor positions, optional hot exit for unsaved buffers
-- [ ] Minimap replacement or scrollbar with find and cursor markers
-- [ ] Recommended config documented for Kitty, WezTerm, Ghostty, Alacritty, Windows Terminal
-- [ ] Release builds for three platforms, install instructions
+- [x] `settings.json` in VS Code's format for the supported subset (`editor.tabSize`, `editor.insertSpaces`, `editor.wordWrap`, `files.autoSave`, `files.exclude`, and so on), with per-language overrides
+- [x] User `keybindings.json` loaded from the config directory, live reload on change
+- [x] Mouse: click, drag select, double and triple click, scroll, `Alt+Click` cursors, tab and explorer clicks, split resize
+- [x] Word wrap
+- [x] Very long line handling
+- [x] Session restore: open files, layout, cursor positions, optional hot exit for unsaved buffers
+- [x] Minimap replacement or scrollbar with find and cursor markers
+- [x] Recommended config documented for Kitty, WezTerm, Ghostty, Alacritty, Windows Terminal
+- [x] Release builds for three platforms, install instructions
 
 **Done when:** the editor can replace VS Code for plain editing for a full working week, with every issue found logged and fixed or scheduled.
 

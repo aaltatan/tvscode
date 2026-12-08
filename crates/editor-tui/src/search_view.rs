@@ -67,6 +67,7 @@ fn globs(list: &str) -> impl Iterator<Item = &str> {
 pub fn search_files(
     root: &Path,
     params: &Params,
+    files_exclude: &[String],
     cancel: &AtomicBool,
     send: &(dyn Fn(FileMatches) + Sync),
 ) -> Result<bool, String> {
@@ -89,7 +90,10 @@ pub fn search_files(
         overrides.add(glob).map_err(|e| e.to_string())?;
     }
 
-    for glob in globs(&params.exclude).chain(DEFAULT_EXCLUDES.iter().copied()) {
+    for glob in globs(&params.exclude)
+        .chain(DEFAULT_EXCLUDES.iter().copied())
+        .chain(files_exclude.iter().map(String::as_str))
+    {
         overrides
             .add(&format!("!{glob}"))
             .map_err(|e| e.to_string())?;
@@ -99,10 +103,7 @@ pub fn search_files(
 
     let mut walker = WalkBuilder::new(root);
 
-    walker
-        .hidden(false)
-        .overrides(overrides)
-        .filter_entry(|e| e.file_name() != ".git");
+    walker.hidden(false).overrides(overrides);
 
     let total = AtomicUsize::new(0);
 
@@ -593,9 +594,15 @@ mod tests {
             exclude: exclude.into(),
         };
 
-        let limited = search_files(root, &params, &AtomicBool::new(false), &|f| {
-            found.lock().unwrap().push(f);
-        })
+        let limited = search_files(
+            root,
+            &params,
+            &editor_core::settings::Settings::default().files_exclude(),
+            &AtomicBool::new(false),
+            &|f| {
+                found.lock().unwrap().push(f);
+            },
+        )
         .unwrap();
 
         assert!(!limited);

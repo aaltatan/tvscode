@@ -120,9 +120,25 @@ Many VS Code shortcuts cannot be detected in the legacy terminal protocol (`Ctrl
 
 Also required: truecolor, synchronized output, bracketed paste, mouse reporting.
 
+Recommended settings for Kitty, WezTerm, Ghostty, Alacritty and Windows Terminal are in [docs/terminals.md](docs/terminals.md).
+
 ## Platforms
 
 Linux, macOS and Windows. The default keymap is platform-specific, as in VS Code.
+
+## Install
+
+Download the archive for your platform from the GitHub release. Builds cover x86-64 Linux, macOS on Apple silicon and Intel, and x86-64 Windows. Put `tvscode` (`tvscode.exe` on Windows) somewhere on your `PATH`. Or build it with Rust stable:
+
+```
+cargo install --locked --path crates/editor-tui
+```
+
+Then run `tvscode [folder or file]`. To list the shortcuts your terminal cannot deliver, run `tvscode --check-keys`.
+
+Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
+
+Settings, keybindings, themes, sessions and hot exit are described in [docs/configuration.md](docs/configuration.md).
 
 ## Roadmap
 

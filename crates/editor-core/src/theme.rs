@@ -53,6 +53,13 @@ const DEFAULTS: &[(&str, &str, &str)] = &[
     ("editorIndentGuide.activeBackground1", "#707070", "#939393"),
     ("editorBracketMatch.background", "#0064001a", "#0064001a"),
     ("editor.findMatchBackground", "#515c6a", "#a8ac94"),
+    ("scrollbarSlider.background", "#79797966", "#64646466"),
+    (
+        "editorOverviewRuler.findMatchForeground",
+        "#d186167e",
+        "#d186167e",
+    ),
+    ("editorCursor.foreground", "#aeafad", "#000000"),
     (
         "editor.findMatchHighlightBackground",
         "#ea5c0055",

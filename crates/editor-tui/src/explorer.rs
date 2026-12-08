@@ -6,9 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
-
-/// VS Code's default `files.exclude`: never shown or scanned.
-const EXCLUDED: &[&str] = &[".git", ".svn", ".hg", "CVS", ".DS_Store", "Thumbs.db"];
+use ignore::overrides::Override;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Child {
@@ -18,9 +16,10 @@ pub struct Child {
     pub ignored: bool,
 }
 
-/// Lists a folder: folders first, then files, each by name ignoring case.
-pub fn list_dir(dir: &Path) -> io::Result<Vec<Child>> {
-    let kept: HashSet<PathBuf> = walker(dir)
+/// Lists a folder: folders first, then files, each by name ignoring case. `excludes` (from
+/// `files.exclude`) are left out.
+pub fn list_dir(dir: &Path, excludes: &Override) -> io::Result<Vec<Child>> {
+    let kept: HashSet<PathBuf> = walker(dir, excludes)
         .max_depth(Some(1))
         .build()
         .filter_map(Result::ok)
@@ -34,12 +33,12 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Child>> {
 
         let name = entry.file_name().to_string_lossy().into_owned();
 
-        if EXCLUDED.contains(&name.as_str()) {
-            continue;
-        }
-
         // Follows symlinks, so a link to a folder lists as a folder.
         let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
+
+        if excludes.matched(entry.path(), is_dir).is_ignore() {
+            continue;
+        }
 
         children.push(Child {
             ignored: !kept.contains(&entry.path()),
@@ -58,8 +57,8 @@ pub fn list_dir(dir: &Path) -> io::Result<Vec<Child>> {
 }
 
 /// Every file under `root` that `.gitignore` and `files.exclude` do not hide. For quick open.
-pub fn scan(root: &Path) -> Vec<PathBuf> {
-    walker(root)
+pub fn scan(root: &Path, excludes: &Override) -> Vec<PathBuf> {
+    walker(root, excludes)
         .build()
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -68,12 +67,10 @@ pub fn scan(root: &Path) -> Vec<PathBuf> {
 }
 
 /// A walk that honours ignore files but, like VS Code, still shows hidden (dot) files.
-fn walker(dir: &Path) -> WalkBuilder {
+fn walker(dir: &Path, excludes: &Override) -> WalkBuilder {
     let mut builder = WalkBuilder::new(dir);
 
-    builder
-        .hidden(false)
-        .filter_entry(|e| !EXCLUDED.contains(&e.file_name().to_string_lossy().as_ref()));
+    builder.hidden(false).overrides(excludes.clone());
 
     builder
 }
@@ -318,6 +315,13 @@ mod tests {
 
     use super::*;
 
+    fn default_excludes(root: &Path) -> Override {
+        crate::config::excludes(
+            root,
+            &editor_core::settings::Settings::default().files_exclude(),
+        )
+    }
+
     /// A temporary folder that is a git repository with a `.gitignore`.
     fn project(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!("tvscode-explorer-{name}"));
@@ -351,7 +355,7 @@ mod tests {
     fn listing_sorts_hides_excluded_and_marks_ignored() {
         let root = project("list");
 
-        let names: Vec<(String, bool)> = list_dir(&root)
+        let names: Vec<(String, bool)> = list_dir(&root, &default_excludes(&root))
             .unwrap()
             .into_iter()
             .map(|c| (c.name, c.ignored))
@@ -379,7 +383,7 @@ mod tests {
     fn scan_respects_gitignore() {
         let root = project("scan");
 
-        let mut files: Vec<String> = scan(&root)
+        let mut files: Vec<String> = scan(&root, &default_excludes(&root))
             .iter()
             .filter_map(|p| p.strip_prefix(&root).ok())
             .map(|p| p.to_string_lossy().replace('\\', "/"))
@@ -407,14 +411,17 @@ mod tests {
 
         let mut explorer = Explorer::new(Some(root.clone()));
 
-        explorer.listed(root.clone(), list_dir(&root));
+        explorer.listed(root.clone(), list_dir(&root, &default_excludes(&root)));
 
         assert_eq!(explorer.len(), 6);
 
         // `src` is selected; expanding asks for its listing once.
         assert_eq!(explorer.expand(), Some(root.join("src")));
 
-        explorer.listed(root.join("src"), list_dir(&root.join("src")));
+        explorer.listed(
+            root.join("src"),
+            list_dir(&root.join("src"), &default_excludes(&root)),
+        );
 
         let names: Vec<String> = (0..3)
             .filter_map(|i| explorer.row(i))

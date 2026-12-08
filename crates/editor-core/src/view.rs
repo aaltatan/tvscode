@@ -3,6 +3,8 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Viewport {
     pub top: usize,
+    /// With word wrap, the row of line `top` shown first.
+    pub top_row: usize,
     pub left: usize,
     pub width: usize,
     pub height: usize,
@@ -33,6 +35,7 @@ mod tests {
     fn scroll_table() {
         let view = Viewport {
             top: 10,
+            top_row: 0,
             left: 5,
             width: 20,
             height: 10,

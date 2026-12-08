@@ -1,14 +1,18 @@
 //! A buffer with its selections, viewport and undo history, and the commands that act on them.
 //! Every command works on the whole selection list.
 
+mod columns;
 mod edits;
 mod folding;
 pub(crate) mod lines;
 mod movement;
+mod pointer;
 mod select;
 #[cfg(test)]
 mod tests;
+mod wrap;
 
+use std::cell::RefCell;
 use std::mem;
 
 use ropey::Rope;
@@ -25,6 +29,7 @@ use crate::view::Viewport;
 pub use edits::{ClipboardData, title_case};
 pub use lines::CommentMode;
 pub use select::{SearchRequest, SearchResult};
+pub use wrap::Row;
 
 /// VS Code's default `editor.tabSize`.
 const TAB_SIZE: usize = 4;
@@ -33,6 +38,9 @@ const READ_ONLY: &str = "Read-only: the file is not valid UTF-8";
 
 /// Cursor states kept for `cursorUndo`, as in VS Code.
 const CURSOR_HISTORY: usize = 50;
+
+/// How far word commands look on each side of the cursor.
+const WORD_WINDOW: usize = 1000;
 
 /// VS Code's edit operation types, which decide where undo groups split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +140,8 @@ pub struct Editor {
     /// ID of the last applied undo group: equal IDs mean equal text.
     state: u64,
     saved_state: u64,
+    /// The version with nothing to undo: 0, or the text last loaded.
+    base_state: u64,
     cursor_undo: Vec<Selection>,
     cursor_redo: Vec<Selection>,
     column: Option<ColumnState>,
@@ -146,6 +156,17 @@ pub struct Editor {
     folded: Vec<(usize, usize)>,
     /// Hidden line intervals `(first, last)`, sorted and merged, from `folded`.
     hidden: Vec<(usize, usize)>,
+    /// Column checkpoints on one long line.
+    checkpoints: RefCell<columns::Checkpoints>,
+    /// `editor.wordWrap` column, and the rows of one long line.
+    wrap: Option<usize>,
+    rows: RefCell<wrap::RowCache>,
+    /// `editor.tabSize`, `editor.insertSpaces` and `editor.detectIndentation`.
+    indentation: (usize, bool, bool),
+    /// The selection or text changed: the view should scroll to the cursor.
+    reveal: bool,
+    /// The word or line a double or triple click selected, which dragging extends from.
+    drag_anchor: Option<(usize, usize)>,
 }
 
 impl Editor {
@@ -169,6 +190,7 @@ impl Editor {
             next_group_id: 0,
             state: 0,
             saved_state: 0,
+            base_state: 0,
             cursor_undo: Vec::new(),
             cursor_redo: Vec::new(),
             column: None,
@@ -179,7 +201,37 @@ impl Editor {
             syntax: Syntax::default(),
             folded: Vec::new(),
             hidden: Vec::new(),
+            checkpoints: RefCell::default(),
+            wrap: None,
+            rows: RefCell::default(),
+            indentation: (TAB_SIZE, true, true),
+            reveal: true,
+            drag_anchor: None,
         }
+    }
+
+    /// Sets the indentation settings and applies them: detected from the text when allowed and
+    /// found, else as set.
+    pub fn set_indentation(&mut self, tab_size: usize, insert_spaces: bool, detect: bool) {
+        self.indentation = (tab_size.max(1), insert_spaces, detect);
+
+        self.apply_indentation();
+    }
+
+    fn apply_indentation(&mut self) {
+        let (tab_size, insert_spaces, detect) = self.indentation;
+
+        let found = detect
+            .then(|| language::detect_indentation(self.text()))
+            .flatten();
+
+        (self.insert_spaces, self.tab_size) = found.unwrap_or((insert_spaces, tab_size));
+    }
+
+    /// Whether the cursor should be scrolled into view, clearing the request. The view stays
+    /// where scrolling put it until the selection or text changes.
+    pub fn take_reveal(&mut self) -> bool {
+        mem::take(&mut self.reveal)
     }
 
     pub fn buffer(&self) -> &Buffer {
@@ -209,14 +261,20 @@ impl Editor {
     pub fn syntax_request(&mut self) -> Option<SyntaxRequest> {
         let top = self.view.top;
 
-        let last = self
-            .visible_lines(top, self.view.height.max(1))
-            .last()
-            .map_or(top, |l| l + 1);
+        let last = self.view_rows().last().map_or(top, |r| r.line + 1);
 
         let view = top..last.max(top + 1);
 
-        self.syntax.request(self.buffer.text(), view)
+        // Long lines are highlighted around the cursor, or around the view when the cursor is off it.
+        let head = self.selection.primary().head;
+
+        let focus = if view.contains(&self.line_of(head)) {
+            head
+        } else {
+            self.line_start(top) + self.grapheme_at_col(top, self.view.left).0
+        };
+
+        self.syntax.request(self.buffer.text(), view, focus)
     }
 
     pub fn apply_syntax(&mut self, result: SyntaxResult) {
@@ -259,6 +317,8 @@ impl Editor {
     /// Replaces the selection without recording it for `cursorUndo`.
     pub fn set_selection(&mut self, selection: Selection) {
         self.selection = self.clamped(selection);
+
+        self.reveal = true;
     }
 
     /// Selects char ranges, e.g. find matches; the first is primary. Recorded for `cursorUndo`.
@@ -310,21 +370,6 @@ impl Editor {
         (line, self.visual_col(head))
     }
 
-    pub fn scroll_to_cursor(&mut self) {
-        let (line, col) = self.cursor_position();
-
-        let top = self.view.top;
-
-        self.view.scroll_to(line, col);
-
-        // With folds, rows are not lines.
-        if !self.hidden.is_empty() {
-            self.view.top = top;
-
-            self.scroll_lines_to(line);
-        }
-    }
-
     pub fn undo(&mut self) -> Result<(), String> {
         let Some(group) = self.undo_stack.pop() else {
             return Ok(());
@@ -334,7 +379,7 @@ impl Editor {
             self.apply(changes);
         }
 
-        self.state = self.undo_stack.last().map_or(0, |g| g.id);
+        self.state = self.next_group_id_of_top();
 
         self.after_history_step(group.before.clone());
 
@@ -504,8 +549,9 @@ impl Editor {
         Ok(())
     }
 
+    /// The version of the text the undo stack leads to: its top group, or the text as loaded.
     fn next_group_id_of_top(&self) -> u64 {
-        self.undo_stack.last().map_or(0, |g| g.id)
+        self.undo_stack.last().map_or(self.base_state, |g| g.id)
     }
 
     /// Replaces each range with a change. The new selection is placed by offsets into the
@@ -550,6 +596,12 @@ impl Editor {
 
     /// Applies changes to the buffer and moves the parked views' selections with them.
     fn apply(&mut self, changes: &ChangeSet) {
+        self.checkpoints.get_mut().edited(changes);
+
+        if let Some(width) = self.wrap {
+            self.rows.get_mut().edited(changes, width);
+        }
+
         self.syntax.edit(self.buffer.text(), changes);
 
         self.map_folds(changes);
@@ -652,19 +704,19 @@ impl Editor {
     /// Replaces the whole text, e.g. when a file finishes loading. Clears the history, detects
     /// the indentation again and keeps every view, with cursors moved to the start.
     pub fn replace_buffer(&mut self, buffer: Buffer) {
+        self.checkpoints.get_mut().clear();
+
+        self.rows.get_mut().clear();
+
         self.syntax.reset();
 
         self.folded.clear();
 
         self.hidden.clear();
 
-        if let Some((insert_spaces, tab_size)) = language::detect_indentation(buffer.text()) {
-            self.insert_spaces = insert_spaces;
-
-            self.tab_size = tab_size;
-        }
-
         self.buffer = buffer;
+
+        self.apply_indentation();
 
         self.undo_stack.clear();
 
@@ -673,6 +725,8 @@ impl Editor {
         self.next_group_id += 1;
 
         self.state = self.next_group_id;
+
+        self.base_state = self.state;
 
         self.saved_state = self.state;
 
@@ -683,12 +737,16 @@ impl Editor {
 
             v.view.top = 0;
 
+            v.view.top_row = 0;
+
             v.view.left = 0;
         }
 
         self.selection = Selection::single(0);
 
         self.view.top = 0;
+
+        self.view.top_row = 0;
 
         self.view.left = 0;
 
@@ -749,6 +807,20 @@ impl Editor {
         text::line_end(self.text(), line)
     }
 
+    /// The chars of `pos`'s line within [`WORD_WINDOW`] of it, and the position of the first.
+    /// Word commands look no further, so they stay fast on very long lines.
+    fn word_window(&self, pos: usize) -> (usize, Vec<char>) {
+        let line = self.line_of(pos);
+
+        let (start, end) = (self.line_start(line), self.line_end(line));
+
+        let from = pos.saturating_sub(WORD_WINDOW).max(start);
+
+        let to = pos.saturating_add(WORD_WINDOW).min(end).max(from);
+
+        (from, self.text().slice(from..to).chars().collect())
+    }
+
     fn content(&self, line: usize) -> String {
         text::line_string(self.text(), line).into_owned()
     }
@@ -759,16 +831,6 @@ impl Editor {
 
     fn eol(&self) -> &'static str {
         self.buffer.line_ending().as_str()
-    }
-
-    fn visual_col(&self, pos: usize) -> usize {
-        let line = self.line_of(pos);
-
-        text::visual_col(
-            &text::line_string(self.text(), line),
-            pos - self.line_start(line),
-            self.tab_size,
-        )
     }
 
     /// One level of indentation: a tab, or `tab_size` spaces.

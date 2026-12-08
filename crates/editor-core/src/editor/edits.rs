@@ -174,21 +174,25 @@ impl Editor {
         self.replace_each(EditKind::Enter, |e, r| {
             let line = e.line_of(r.start());
 
-            let content: Vec<char> = e.content(line).chars().collect();
+            let rope = e.text();
 
-            let col = r.start() - e.line_start(line);
+            let content = text::line_content(rope, line);
 
-            let indent: String = content[..col.min(content.len())]
-                .iter()
-                .take_while(|c| **c == ' ' || **c == '\t')
+            let col = (r.start() - e.line_start(line)).min(content.len_chars());
+
+            let indent: String = content
+                .chars()
+                .take(col)
+                .take_while(|c| *c == ' ' || *c == '\t')
                 .collect();
 
-            let before = content[..col.min(content.len())]
-                .iter()
-                .rev()
+            let before = content
+                .slice(..col)
+                .chars_at(col)
+                .reversed()
                 .find(|c| !c.is_whitespace());
 
-            let rope = e.text();
+            let before = before.as_ref();
 
             let after = (r.end() < rope.len_chars()).then(|| rope.char(r.end()));
 
@@ -263,11 +267,7 @@ impl Editor {
                 return (change(r, ""), None);
             }
 
-            let line = e.line_of(r.head);
-
-            let start = e.line_start(line);
-
-            let chars: Vec<char> = e.content(line).chars().collect();
+            let (start, chars) = e.word_window(r.head);
 
             let col = r.head - start;
 
@@ -294,11 +294,7 @@ impl Editor {
                 return (change(r, ""), None);
             }
 
-            let line = e.line_of(r.head);
-
-            let start = e.line_start(line);
-
-            let chars: Vec<char> = e.content(line).chars().collect();
+            let (start, chars) = e.word_window(r.head);
 
             let col = r.head - start;
 
@@ -370,11 +366,7 @@ impl Editor {
 
     /// Char range of the word at or ending at `pos`.
     pub(crate) fn word_range(&self, pos: usize) -> Option<(usize, usize)> {
-        let line = self.line_of(pos);
-
-        let start = self.line_start(line);
-
-        let chars: Vec<char> = self.content(line).chars().collect();
+        let (start, chars) = self.word_window(pos);
 
         words::word_at(&chars, pos - start).map(|(a, b)| (start + a, start + b))
     }

@@ -1,12 +1,14 @@
 //! Line, grapheme and visual column helpers.
 //!
-//! shortcut: functions that take a line copy it into a `String`, so cost is proportional to the
-//! line length. Fine for normal files; Phase 7 "very long line handling" replaces this.
+//! They read lines through rope slices without copying them, step over plain ASCII a chunk at a
+//! time, and find grapheme boundaries from the chunks around a position. Work is proportional to
+//! the distance walked, so very long lines stay responsive.
 
 use std::borrow::Cow;
 
+use ropey::str_utils::{byte_to_char_idx, char_to_byte_idx};
 use ropey::{Rope, RopeSlice};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
 use unicode_width::UnicodeWidthStr;
 
 /// Chars in `line` before its line ending.
@@ -50,44 +52,171 @@ pub fn grapheme_width(g: &str, col: usize, tab_size: usize) -> usize {
     }
 }
 
-/// Visual column of char offset `idx` in a line's content.
-pub fn visual_col(line: &str, idx: usize, tab_size: usize) -> usize {
-    let mut col = 0;
+/// The grapheme boundary after char `pos` of `slice` (its length at the end).
+pub fn next_grapheme(slice: RopeSlice, pos: usize) -> usize {
+    let len = slice.len_bytes();
 
-    let mut chars = 0;
+    let byte = slice.char_to_byte(pos);
 
-    for g in line.graphemes(true) {
-        if chars >= idx {
+    if byte >= len {
+        return slice.len_chars();
+    }
+
+    let (mut chunk, mut chunk_byte, mut chunk_char, _) = slice.chunk_at_byte(byte);
+
+    let mut cursor = GraphemeCursor::new(byte, len, true);
+
+    loop {
+        match cursor.next_boundary(chunk, chunk_byte) {
+            Ok(None) => return slice.len_chars(),
+            Ok(Some(n)) => return chunk_char + byte_to_char_idx(chunk, n - chunk_byte),
+            Err(GraphemeIncomplete::NextChunk) => {
+                chunk_byte += chunk.len();
+
+                chunk_char += byte_to_char_idx(chunk, chunk.len());
+
+                chunk = slice.chunk_at_byte(chunk_byte).0;
+            }
+            Err(GraphemeIncomplete::PreContext(n)) => {
+                let context = slice.chunk_at_byte(n - 1).0;
+
+                cursor.provide_context(context, n - context.len());
+            }
+            Err(_) => return pos + 1,
+        }
+    }
+}
+
+/// The grapheme boundary before char `pos` of `slice` (0 at the start).
+pub fn prev_grapheme(slice: RopeSlice, pos: usize) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+
+    let byte = slice.char_to_byte(pos);
+
+    let (mut chunk, mut chunk_byte, mut chunk_char, _) = slice.chunk_at_byte(byte - 1);
+
+    let mut cursor = GraphemeCursor::new(byte, slice.len_bytes(), true);
+
+    loop {
+        match cursor.prev_boundary(chunk, chunk_byte) {
+            Ok(None) => return 0,
+            Ok(Some(n)) => return chunk_char + byte_to_char_idx(chunk, n - chunk_byte),
+            Err(GraphemeIncomplete::PrevChunk) => {
+                (chunk, chunk_byte, chunk_char, _) = slice.chunk_at_byte(chunk_byte - 1);
+            }
+            Err(GraphemeIncomplete::PreContext(n)) => {
+                let context = slice.chunk_at_byte(n - 1).0;
+
+                cursor.provide_context(context, n - context.len());
+            }
+            Err(_) => return pos - 1,
+        }
+    }
+}
+
+/// Walks a line's content from its start, over each grapheme that starts before char `max_pos`
+/// and ends by visual column `max_col`. Returns the char offset and visual column reached.
+pub fn advance(line: RopeSlice, max_pos: usize, max_col: usize, tab_size: usize) -> (usize, usize) {
+    advance_from(line, (0, 0), max_pos, max_col, tab_size)
+}
+
+/// `advance` from a known grapheme boundary and its visual column.
+pub fn advance_from(
+    line: RopeSlice,
+    from: (usize, usize),
+    max_pos: usize,
+    max_col: usize,
+    tab_size: usize,
+) -> (usize, usize) {
+    let end = max_pos.min(line.len_chars());
+
+    let (mut pos, mut col) = from;
+
+    while pos < end && col < max_col {
+        let (chunk, _, chunk_char, _) = line.chunk_at_char(pos);
+
+        let bytes = &chunk.as_bytes()[char_to_byte_idx(chunk, pos - chunk_char)..];
+
+        // An ASCII char is a whole grapheme when an ASCII char follows it; one before a combining
+        // mark, or last in the chunk, goes the slow way.
+        let len = bytes.len().saturating_sub(1).min(end - pos);
+
+        let run = &bytes[..len];
+
+        if run.is_ascii() && !run.contains(&b'\t') {
+            let whole = if bytes[len].is_ascii() {
+                len
+            } else {
+                len.saturating_sub(1)
+            };
+
+            let n = whole.min(max_col - col);
+
+            if n > 0 {
+                pos += n;
+
+                col += n;
+
+                continue;
+            }
+        } else {
+            let mut moved = false;
+
+            for (i, &b) in run.iter().enumerate() {
+                if !b.is_ascii() || !bytes[i + 1].is_ascii() {
+                    break;
+                }
+
+                let width = if b == b'\t' {
+                    tab_size - col % tab_size
+                } else {
+                    1
+                };
+
+                if col + width > max_col {
+                    return (pos, col);
+                }
+
+                pos += 1;
+
+                col += width;
+
+                moved = true;
+            }
+
+            if moved {
+                continue;
+            }
+        }
+
+        let next = next_grapheme(line, pos);
+
+        let g: Cow<str> = line.slice(pos..next).into();
+
+        let width = grapheme_width(&g, col, tab_size);
+
+        if col + width > max_col {
             break;
         }
 
-        col += grapheme_width(g, col, tab_size);
+        pos = next;
 
-        chars += g.chars().count();
+        col += width;
     }
 
-    col
+    (pos, col)
+}
+
+/// Visual column of char offset `idx` in a line's content.
+pub fn visual_col(line: RopeSlice, idx: usize, tab_size: usize) -> usize {
+    advance(line, idx, usize::MAX, tab_size).1
 }
 
 /// Char offset of the grapheme boundary at or before visual column `target`.
-pub fn char_at_col(line: &str, target: usize, tab_size: usize) -> usize {
-    let mut col = 0;
-
-    let mut chars = 0;
-
-    for g in line.graphemes(true) {
-        let width = grapheme_width(g, col, tab_size);
-
-        if col + width > target {
-            break;
-        }
-
-        col += width;
-
-        chars += g.chars().count();
-    }
-
-    chars
+pub fn char_at_col(line: RopeSlice, target: usize, tab_size: usize) -> usize {
+    advance(line, usize::MAX, target, tab_size).0
 }
 
 /// The previous grapheme boundary. From a line start it goes to the end of the previous line's
@@ -105,30 +234,16 @@ pub fn prev_boundary(rope: &Rope, pos: usize) -> usize {
         };
     }
 
-    let content = line_string(rope, line);
+    let content = line_content(rope, line);
 
     let target = pos - start;
 
-    let mut chars = 0;
-
-    let mut last = 0;
-
-    for g in content.graphemes(true) {
-        if chars >= target {
-            break;
-        }
-
-        last = chars;
-
-        chars += g.chars().count();
-    }
-
     // Inside the line ending: step back to the end of the content.
-    if target > chars {
-        last = chars;
+    if target > content.len_chars() {
+        return start + content.len_chars();
     }
 
-    start + last
+    start + prev_grapheme(content, target)
 }
 
 /// The next grapheme boundary. From the end of a line's content it goes to the next line start.
@@ -137,18 +252,12 @@ pub fn next_boundary(rope: &Rope, pos: usize) -> usize {
 
     let start = rope.line_to_char(line);
 
-    let content = line_string(rope, line);
+    let content = line_content(rope, line);
 
     let target = pos - start;
 
-    let mut chars = 0;
-
-    for g in content.graphemes(true) {
-        chars += g.chars().count();
-
-        if chars > target {
-            return start + chars;
-        }
+    if target < content.len_chars() {
+        return start + next_grapheme(content, target);
     }
 
     if line + 1 < rope.len_lines() {
@@ -174,7 +283,7 @@ mod tests {
         ];
 
         for (line, idx, expected) in cases {
-            assert_eq!(visual_col(line, idx, 4), expected, "{line:?} {idx}");
+            assert_eq!(visual_col(line.into(), idx, 4), expected, "{line:?} {idx}");
         }
     }
 
@@ -191,8 +300,47 @@ mod tests {
         ];
 
         for (line, col, expected) in cases {
-            assert_eq!(char_at_col(line, col, 4), expected, "{line:?} {col}");
+            assert_eq!(char_at_col(line.into(), col, 4), expected, "{line:?} {col}");
         }
+    }
+
+    /// Long lines span many rope chunks; columns must match a plain walk over the graphemes,
+    /// including combining marks and tabs that fall on chunk edges.
+    #[test]
+    fn long_lines_across_chunks() {
+        let unit = "ab\tcd e\u{301}f 漢 xyz;";
+
+        let line = unit.repeat(500);
+
+        let rope = Rope::from_str(&line);
+
+        let slice = rope.slice(..);
+
+        assert!(rope.chunks().count() > 5);
+
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let (mut pos, mut col) = (0, 0);
+
+        for (i, g) in line.graphemes(true).enumerate() {
+            if i % 7 == 0 {
+                assert_eq!(visual_col(slice, pos, 4), col, "at char {pos}");
+
+                assert_eq!(char_at_col(slice, col, 4), pos, "at col {col}");
+
+                assert_eq!(next_grapheme(slice, pos), pos + g.chars().count());
+            }
+
+            pos += g.chars().count();
+
+            col += grapheme_width(g, col, 4);
+
+            if i % 7 == 0 {
+                assert_eq!(prev_grapheme(slice, pos), pos - g.chars().count());
+            }
+        }
+
+        assert_eq!(visual_col(slice, usize::MAX, 4), col);
     }
 
     #[test]

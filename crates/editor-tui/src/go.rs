@@ -146,6 +146,8 @@ impl App {
 
         editor.view.top = line.saturating_sub(editor.view.height / 2);
 
+        editor.view.top_row = 0;
+
         self.focus = Focus::Editor;
     }
 
@@ -493,6 +495,7 @@ impl App {
             generation,
             root,
             params,
+            exclude: self.settings.files_exclude(),
             cancel,
         });
     }
@@ -544,6 +547,8 @@ impl App {
             editor.select_ranges(&[(s, e)]);
 
             editor.view.top = line.saturating_sub(editor.view.height / 2);
+
+            editor.view.top_row = 0;
         }
     }
 

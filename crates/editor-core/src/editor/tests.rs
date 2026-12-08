@@ -754,3 +754,289 @@ fn folding_hides_lines_from_view_and_movement() {
         "only `if x`, at level 2"
     );
 }
+
+/// Rows of a wrapped line as text, with continuation rows' indentation as spaces.
+fn wrapped_rows(editor: &Editor) -> Vec<String> {
+    editor
+        .rows_from((0, 0), 20)
+        .iter()
+        .map(|r| {
+            let text = editor.text().slice(r.start..r.end).to_string();
+
+            format!("{}{}", " ".repeat(r.indent), text.trim_end_matches('\n'))
+        })
+        .collect()
+}
+
+#[test]
+fn word_wrap_breaks_after_spaces_and_keeps_indentation() {
+    let cases: [(&str, usize, &[&str]); 6] = [
+        ("one two three four", 9, &["one two ", "three ", "four"]),
+        ("abcdefghij", 4, &["abcd", "efgh", "ij"]),
+        (
+            "  let x = call(a, b);",
+            11,
+            &["  let x = ", "  call(a, ", "  b);"],
+        ),
+        (
+            "  let x = call(a, b);",
+            12,
+            &["  let x = ", "  call(a, b)", "  ;"],
+        ),
+        ("a.b.c.d", 3, &["a.", "b.", "c.d"]),
+        ("漢字漢字", 5, &["漢字", "漢字"]),
+    ];
+
+    for (text, width, rows) in cases {
+        let mut editor = Editor::new(Buffer::from_text(text));
+
+        editor.set_wrap(Some(width));
+
+        assert_eq!(wrapped_rows(&editor), rows, "{text:?} at {width}");
+    }
+}
+
+/// Up and down move by rows, keeping the cell; a row's end shows at the next row's start, so
+/// the cursor stops before it.
+#[test]
+fn word_wrap_moves_by_rows() {
+    let cases = [
+        (
+            "one two |three four\nx",
+            "cursorDown",
+            "one two three |four\nx",
+        ),
+        (
+            "one |two three four\nx",
+            "cursorDown",
+            "one two thre|e four\nx",
+        ),
+        (
+            "one two three four\nx|",
+            "cursorUp",
+            "one two three f|our\nx",
+        ),
+        (
+            "one two three four\n|x",
+            "cursorUp",
+            "one two three |four\nx",
+        ),
+        ("one two |three four", "cursorUp", "|one two three four"),
+        ("one two three |four", "cursorDown", "one two three four|"),
+    ];
+
+    for (before, command, after) in cases {
+        let mut editor = editor_from(language::PLAINTEXT, before);
+
+        editor.set_wrap(Some(9));
+
+        step(&mut editor, command);
+
+        assert_eq!(render(&editor), after, "{before:?} {command}");
+    }
+}
+
+#[test]
+fn word_wrap_scrolls_by_rows() {
+    let mut editor = Editor::new(Buffer::from_text(&"word ".repeat(40)));
+
+    editor.set_wrap(Some(10));
+
+    editor.view.height = 3;
+
+    editor.set_selection(Selection::single(editor.text().len_chars()));
+
+    editor.scroll_to_cursor();
+
+    assert_eq!((editor.view.top, editor.view.top_row), (0, 17));
+
+    let rows = editor.view_rows();
+
+    assert_eq!(rows.len(), 3);
+
+    assert!(rows[2].last);
+
+    editor.set_selection(Selection::single(0));
+
+    editor.scroll_to_cursor();
+
+    assert_eq!((editor.view.top, editor.view.top_row), (0, 0));
+}
+
+/// The rows of a long line are kept and follow edits; they match rows computed afresh.
+#[test]
+fn word_wrap_long_line_rows_follow_edits() {
+    let line = "alpha beta, gamma(delta) 漢字 epsilon\t".repeat(1000);
+
+    let mut editor = Editor::new(Buffer::from_text(&line));
+
+    editor.set_wrap(Some(30));
+
+    let fresh = |e: &Editor| {
+        let mut copy = Editor::new(Buffer::from_text(&e.text().to_string()));
+
+        copy.set_wrap(Some(30));
+
+        let n = copy.row_count(0);
+
+        (0..n).map(|i| copy.row(0, i)).collect::<Vec<_>>()
+    };
+
+    let rows = |e: &Editor| (0..e.row_count(0)).map(|i| e.row(0, i)).collect::<Vec<_>>();
+
+    assert_eq!(rows(&editor), fresh(&editor));
+
+    for at in [20_000, 30, 0] {
+        editor.set_selection(Selection::single(at));
+
+        editor.type_text("xyz ").unwrap();
+
+        assert_eq!(rows(&editor), fresh(&editor), "typed at {at}");
+    }
+}
+
+#[test]
+fn indentation_settings_and_final_newline() {
+    let mut editor = Editor::new(Buffer::from_text("a\n\tb\n\t\tc"));
+
+    editor.set_indentation(2, true, true);
+
+    assert_eq!(
+        (editor.tab_size, editor.insert_spaces),
+        (4, false),
+        "detected"
+    );
+
+    editor.set_indentation(2, true, false);
+
+    assert_eq!((editor.tab_size, editor.insert_spaces), (2, true), "as set");
+
+    editor.insert_final_newline().unwrap();
+
+    editor.insert_final_newline().unwrap();
+
+    assert_eq!(editor.text().to_string(), "a\n\tb\n\t\tc\n");
+
+    let mut empty = Editor::new(Buffer::from_text(""));
+
+    empty.insert_final_newline().unwrap();
+
+    assert_eq!(empty.text().len_chars(), 0);
+}
+
+/// Mouse gestures by VS Code's internal command IDs, at `(line, column)` 1-based positions.
+#[test]
+fn pointer_commands() {
+    let at = |line: usize, column: usize| json!({ "position": { "lineNumber": line, "column": column } });
+
+    type Case<'a> = (&'a str, &'a [(&'a str, (usize, usize))], &'a str);
+
+    let cases: &[Case] = &[
+        ("|one two\nthree", &[("_moveTo", (2, 3))], "one two\nth|ree"),
+        (
+            "one |two\nthree",
+            &[("_moveToSelect", (2, 3))],
+            "one [two\nth|ree",
+        ),
+        (
+            "one |two\nthree",
+            &[("_moveToSelect", (1, 2))],
+            "o|ne ]two\nthree",
+        ),
+        (
+            "|one two\nthree",
+            &[("_moveTo", (1, 99))],
+            "one two|\nthree",
+        ),
+        ("|one two\nthree", &[("_moveTo", (9, 1))], "one two\n|three"),
+        ("|one two", &[("_createCursor", (1, 5))], "|one |two"),
+        ("|one |two", &[("_createCursor", (1, 5))], "|one two"),
+        (
+            "one two three",
+            &[("_wordSelect", (1, 6))],
+            "one [two| three",
+        ),
+        (
+            "one two three",
+            &[("_wordSelect", (1, 6)), ("_wordSelectDrag", (1, 11))],
+            "one [two three|",
+        ),
+        (
+            "one two three",
+            &[("_wordSelect", (1, 6)), ("_wordSelectDrag", (1, 2))],
+            "|one two] three",
+        ),
+        ("a\nb\nc", &[("_lineSelect", (2, 1))], "a\n[b\n|c"),
+        (
+            "a\nb\nc",
+            &[("_lineSelect", (2, 1)), ("_lineSelectDrag", (3, 1))],
+            "a\n[b\nc|",
+        ),
+    ];
+
+    for (before, steps, after) in cases {
+        let mut editor = editor_from(language::PLAINTEXT, before);
+
+        for (id, (line, column)) in steps.iter() {
+            let run = EDITOR_COMMANDS.iter().find(|(c, _)| c == id).unwrap().1;
+
+            run(&mut editor, Some(&at(*line, *column))).unwrap();
+        }
+
+        assert_eq!(render(&editor), *after, "{before:?} {steps:?}");
+    }
+}
+
+/// Scrolling moves the view, not the cursor, and asks for no reveal.
+#[test]
+fn scrolling_leaves_the_cursor() {
+    let mut editor = Editor::new(Buffer::from_text(&"x\n".repeat(100)));
+
+    editor.view.height = 10;
+
+    editor.take_reveal();
+
+    step(&mut editor, "scrollPageDown");
+
+    assert_eq!(editor.view.top, 9);
+
+    let run = EDITOR_COMMANDS
+        .iter()
+        .find(|(c, _)| *c == "editorScroll")
+        .unwrap()
+        .1;
+
+    run(
+        &mut editor,
+        Some(&json!({ "to": "up", "by": "line", "value": 3 })),
+    )
+    .unwrap();
+
+    assert_eq!(editor.view.top, 6);
+
+    assert_eq!(editor.selection().primary().head, 0);
+
+    assert!(!editor.take_reveal());
+
+    step(&mut editor, "cursorDown");
+
+    assert!(editor.take_reveal());
+}
+
+/// Undoing every edit after a load returns to the loaded, saved text.
+#[test]
+fn undo_after_a_load_is_clean() {
+    let mut editor = Editor::new(Buffer::from_text("a"));
+
+    editor.replace_buffer(Buffer::from_text("loaded"));
+
+    assert!(!editor.is_dirty());
+
+    editor.type_text("x").unwrap();
+
+    assert!(editor.is_dirty());
+
+    editor.undo().unwrap();
+
+    assert!(!editor.is_dirty());
+}

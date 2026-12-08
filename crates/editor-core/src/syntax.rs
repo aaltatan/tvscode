@@ -26,6 +26,11 @@ const VIEWPORT_FIRST: usize = 1024 * 1024;
 /// Lines highlighted above and below the view.
 const MARGIN: usize = 100;
 
+/// Bytes highlighted on each side of the focus (the cursor, or the view when the cursor is off
+/// it): a very long line is highlighted near it only, so each edit maps a bounded number of
+/// spans.
+const REACH: usize = 256 * 1024;
+
 /// Scope names for bracket pair colours, by nesting level modulo 6.
 pub const BRACKET_SCOPES: [&str; 6] = [
     "bracket.1",
@@ -252,6 +257,9 @@ pub struct Syntax {
     /// Changes the request and result belong to; bumped when the text is replaced.
     generation: u64,
     lines: Range<usize>,
+    /// Bytes the spans cover, and whether that is less than the lines (see [`REACH`]).
+    window: Range<usize>,
+    clipped: bool,
     spans: Vec<Span>,
     /// Foldable line ranges `(header, last hidden line)`, from the last full parse.
     folds: Vec<(usize, usize)>,
@@ -263,6 +271,9 @@ pub struct SyntaxRequest {
     tree: Option<Tree>,
     language: &'static str,
     lines: Range<usize>,
+    /// The bytes to highlight: the lines, within [`REACH`] of the focus.
+    bytes: Range<usize>,
+    clipped: bool,
     full: bool,
     generation: u64,
 }
@@ -270,6 +281,8 @@ pub struct SyntaxRequest {
 pub struct SyntaxResult {
     tree: Option<Tree>,
     lines: Range<usize>,
+    bytes: Range<usize>,
+    clipped: bool,
     spans: Vec<Span>,
     folds: Option<Vec<(usize, usize)>>,
     generation: u64,
@@ -367,10 +380,29 @@ impl Syntax {
 
     /// A request when the text changed or the view left the highlighted lines, and none is
     /// running.
-    pub fn request(&mut self, text: &Rope, view: Range<usize>) -> Option<SyntaxRequest> {
+    pub fn request(
+        &mut self,
+        text: &Rope,
+        view: Range<usize>,
+        focus: usize,
+    ) -> Option<SyntaxRequest> {
         let language = self.language?;
 
-        let covered = self.lines.start <= view.start && view.end <= self.lines.end;
+        let at = text.char_to_byte(focus.min(text.len_chars()));
+
+        let line_byte = |l: usize| text.line_to_byte(l.min(text.len_lines()));
+
+        // Highlights near the cursor are still in the window, or the window reaches the lines' ends.
+        let near = || {
+            let (first, last) = (line_byte(self.lines.start), line_byte(self.lines.end));
+
+            self.window.start <= at.saturating_sub(REACH / 2).max(first)
+                && at.saturating_add(REACH / 2).min(last) <= self.window.end
+        };
+
+        let covered = self.lines.start <= view.start
+            && view.end <= self.lines.end
+            && (!self.clipped || near());
 
         if self.running || !self.dirty && covered {
             return None;
@@ -386,11 +418,19 @@ impl Syntax {
 
         let lines = view.start.saturating_sub(MARGIN)..view.end + MARGIN;
 
+        let (first, last) = (line_byte(lines.start), line_byte(lines.end));
+
+        let start = first.max(at.saturating_sub(REACH)).min(last);
+
+        let end = last.min(at.saturating_add(REACH)).max(start);
+
         Some(SyntaxRequest {
             text: text.clone(),
             tree: self.tree.clone(),
             language,
             lines,
+            bytes: start..end,
+            clipped: start > first || end < last,
             full: text.len_bytes() <= LARGE_FILE,
             generation: self.generation,
         })
@@ -411,6 +451,10 @@ impl Syntax {
         self.spans = spans;
 
         self.lines = result.lines;
+
+        self.window = result.bytes;
+
+        self.clipped = result.clipped;
 
         if let Some(mut tree) = result.tree {
             for edit in &self.pending {
@@ -447,9 +491,13 @@ impl SyntaxRequest {
 
         let generation = self.generation;
 
+        let (bytes, clipped) = (self.bytes.clone(), self.clipped);
+
         let empty = |lines: Range<usize>| SyntaxResult {
             tree: None,
             lines,
+            bytes: bytes.clone(),
+            clipped,
             spans: Vec::new(),
             folds: None,
             generation,
@@ -463,8 +511,8 @@ impl SyntaxRequest {
         let text = &self.text;
 
         if !self.full || self.tree.is_none() && text.len_bytes() > VIEWPORT_FIRST {
-            let window = parse_window(grammar, text, lines.clone())
-                .map(|tree| highlight(grammar, &tree, text, lines.clone()))
+            let window = parse_window(grammar, text, bytes.clone())
+                .map(|tree| highlight(grammar, &tree, text, bytes.clone()))
                 .unwrap_or_default();
 
             let result = SyntaxResult {
@@ -485,12 +533,10 @@ impl SyntaxRequest {
         };
 
         SyntaxResult {
-            spans: highlight(grammar, &tree, text, lines.clone()),
+            spans: highlight(grammar, &tree, text, bytes.clone()),
             folds: Some(folds(&tree)),
             tree: Some(tree),
-            lines,
-            generation: self.generation,
-            partial: false,
+            ..empty(lines)
         }
     }
 }
@@ -525,16 +571,14 @@ fn parse(
     parser.parse_with_options(&mut read, old, None)
 }
 
-/// Parses only `lines`, for a quick look at a large file.
-fn parse_window(grammar: &Grammar, text: &Rope, lines: Range<usize>) -> Option<Tree> {
-    let start_byte = text.line_to_byte(lines.start);
-
-    let end_byte = text.line_to_byte(lines.end);
+/// Parses only `bytes`, for a quick look at a large file.
+fn parse_window(grammar: &Grammar, text: &Rope, bytes: Range<usize>) -> Option<Tree> {
+    let (start_byte, end_byte) = (bytes.start, bytes.end);
 
     let range = tree_sitter::Range {
         start_byte,
         end_byte,
-        start_point: Point::new(lines.start, 0),
+        start_point: point(text, start_byte),
         end_point: point(text, end_byte),
     };
 
@@ -583,17 +627,15 @@ impl<'a> TextProvider<&'a [u8]> for RopeText<'a> {
     }
 }
 
-/// Highlight spans for `lines`: query captures painted outer to inner (and, for one node, the
+/// Highlight spans for `bytes`: query captures painted outer to inner (and, for one node, the
 /// first pattern last so it wins), then bracket pair colours.
 fn highlight(
     grammar: &'static Grammar,
     tree: &Tree,
     text: &Rope,
-    lines: Range<usize>,
+    bytes: Range<usize>,
 ) -> Vec<Span> {
-    let start = text.line_to_byte(lines.start);
-
-    let end = text.line_to_byte(lines.end);
+    let (start, end) = (bytes.start, bytes.end.min(text.len_bytes()));
 
     if start >= end {
         return Vec::new();
@@ -1006,7 +1048,7 @@ mod tests {
 
         let (rope, tree) = parsed("rust", text);
 
-        let spans = highlight(grammar("rust").unwrap(), &tree, &rope, 0..3);
+        let spans = highlight(grammar("rust").unwrap(), &tree, &rope, 0..rope.len_bytes());
 
         let scope_of = |s: &str| {
             let at = text.find(s).unwrap();
@@ -1057,7 +1099,7 @@ mod tests {
 
         let mut rope = Rope::from_str("fn a() {}\n");
 
-        let request = syntax.request(&rope, 0..1).unwrap();
+        let request = syntax.request(&rope, 0..1, 0).unwrap();
 
         syntax.apply(request.run(&|_| {}));
 
@@ -1072,7 +1114,7 @@ mod tests {
 
         changes.apply(&mut rope);
 
-        let request = syntax.request(&rope, 0..3).unwrap();
+        let request = syntax.request(&rope, 0..3, 0).unwrap();
 
         // Typed while the request runs: its result is brought up to date.
         let changes = ChangeSet::new(vec![Change {
@@ -1089,7 +1131,7 @@ mod tests {
 
         assert!(syntax.dirty, "the late edit asks for another parse");
 
-        let request = syntax.request(&rope, 0..5).unwrap();
+        let request = syntax.request(&rope, 0..5, 0).unwrap();
 
         syntax.apply(request.run(&|_| {}));
 
@@ -1122,7 +1164,7 @@ mod tests {
 
         let rope = Rope::from_str(&text);
 
-        let request = syntax.request(&rope, 5000..5010).unwrap();
+        let request = syntax.request(&rope, 5000..5010, 0).unwrap();
 
         syntax.apply(request.run(&|_| {}));
 
