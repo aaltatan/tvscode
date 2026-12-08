@@ -2,6 +2,7 @@
 //! Every command works on the whole selection list.
 
 mod edits;
+mod folding;
 pub(crate) mod lines;
 mod movement;
 mod select;
@@ -17,6 +18,7 @@ use crate::change::{Assoc, Change, ChangeSet};
 use crate::language::{self, Language};
 use crate::search::Query;
 use crate::selection::{Range, Selection};
+use crate::syntax::{self, Syntax, SyntaxRequest, SyntaxResult};
 use crate::text;
 use crate::view::Viewport;
 
@@ -139,6 +141,11 @@ pub struct Editor {
     /// Positions of closing characters inserted by auto-closing, which typing may overtype.
     auto_closed: Vec<usize>,
     request: Option<SearchRequest>,
+    syntax: Syntax,
+    /// Collapsed folds as char positions: the header line's start and the last hidden line's start.
+    folded: Vec<(usize, usize)>,
+    /// Hidden line intervals `(first, last)`, sorted and merged, from `folded`.
+    hidden: Vec<(usize, usize)>,
 }
 
 impl Editor {
@@ -169,6 +176,9 @@ impl Editor {
             expand_stack: Vec::new(),
             auto_closed: Vec::new(),
             request: None,
+            syntax: Syntax::default(),
+            folded: Vec::new(),
+            hidden: Vec::new(),
         }
     }
 
@@ -186,6 +196,60 @@ impl Editor {
 
     pub fn set_language(&mut self, language: Language) {
         self.language = language;
+
+        self.syntax.set_language(language.id);
+    }
+
+    pub fn syntax(&self) -> &Syntax {
+        &self.syntax
+    }
+
+    /// A parse and highlight to run off the UI thread, when the text changed or the view moved
+    /// past the highlighted lines.
+    pub fn syntax_request(&mut self) -> Option<SyntaxRequest> {
+        let top = self.view.top;
+
+        let last = self
+            .visible_lines(top, self.view.height.max(1))
+            .last()
+            .map_or(top, |l| l + 1);
+
+        let view = top..last.max(top + 1);
+
+        self.syntax.request(self.buffer.text(), view)
+    }
+
+    pub fn apply_syntax(&mut self, result: SyntaxResult) {
+        self.syntax.apply(result);
+    }
+
+    /// `editor.action.jumpToBracket`: from a bracket to its partner, else to the bracket
+    /// enclosing the cursor.
+    pub fn jump_to_bracket(&mut self) {
+        let Some(tree) = self.syntax.tree() else {
+            return;
+        };
+
+        let text = self.buffer.text();
+
+        let ranges = self
+            .selection
+            .ranges()
+            .iter()
+            .map(|r| {
+                let target = syntax::matching_bracket(tree, text, r.head)
+                    .map(|(_, partner)| partner)
+                    .or_else(|| {
+                        let (start, _) = syntax::enclosing_bracket(tree, text, r.head)?;
+
+                        Some(start)
+                    });
+
+                target.map_or(*r, Range::cursor)
+            })
+            .collect();
+
+        self.select(Selection::new(ranges, self.selection.primary_index()));
     }
 
     pub fn selection(&self) -> &Selection {
@@ -195,6 +259,28 @@ impl Editor {
     /// Replaces the selection without recording it for `cursorUndo`.
     pub fn set_selection(&mut self, selection: Selection) {
         self.selection = self.clamped(selection);
+    }
+
+    /// Selects char ranges, e.g. find matches; the first is primary. Recorded for `cursorUndo`.
+    pub fn select_ranges(&mut self, ranges: &[(usize, usize)]) {
+        if ranges.is_empty() {
+            return;
+        }
+
+        let ranges = ranges.iter().map(|&(s, e)| Range::new(s, e)).collect();
+
+        self.select(Selection::new(ranges, 0));
+    }
+
+    /// Applies changes as one undoable edit, e.g. a replace; selections move with the text.
+    pub fn edit(&mut self, changes: Vec<Change>) -> Result<(), String> {
+        self.push_undo_stop();
+
+        let result = self.transact(EditKind::Other, changes, Self::mapped_selection);
+
+        self.push_undo_stop();
+
+        result
     }
 
     /// Identifies the text state: equal after undoing back to it.
@@ -227,7 +313,16 @@ impl Editor {
     pub fn scroll_to_cursor(&mut self) {
         let (line, col) = self.cursor_position();
 
+        let top = self.view.top;
+
         self.view.scroll_to(line, col);
+
+        // With folds, rows are not lines.
+        if !self.hidden.is_empty() {
+            self.view.top = top;
+
+            self.scroll_lines_to(line);
+        }
     }
 
     pub fn undo(&mut self) -> Result<(), String> {
@@ -269,6 +364,8 @@ impl Editor {
     fn after_history_step(&mut self, selection: Selection) {
         self.selection = self.clamped(selection);
 
+        self.reveal_cursors();
+
         self.last_kind = EditKind::Other;
 
         self.clear_transient();
@@ -301,6 +398,8 @@ impl Editor {
         self.auto_closed.clear();
 
         self.clear_transient();
+
+        self.reveal_cursors();
     }
 
     /// Drops state that only lives while the user repeats one kind of command.
@@ -396,6 +495,8 @@ impl Editor {
 
         self.clear_transient();
 
+        self.reveal_cursors();
+
         self.cursor_undo.clear();
 
         self.cursor_redo.clear();
@@ -449,7 +550,15 @@ impl Editor {
 
     /// Applies changes to the buffer and moves the parked views' selections with them.
     fn apply(&mut self, changes: &ChangeSet) {
+        self.syntax.edit(self.buffer.text(), changes);
+
+        self.map_folds(changes);
+
         self.buffer.apply(changes);
+
+        if !self.folded.is_empty() {
+            self.refresh_folds();
+        }
 
         for v in &mut self.parked {
             v.selection = map_selection(&v.selection, changes);
@@ -543,6 +652,12 @@ impl Editor {
     /// Replaces the whole text, e.g. when a file finishes loading. Clears the history, detects
     /// the indentation again and keeps every view, with cursors moved to the start.
     pub fn replace_buffer(&mut self, buffer: Buffer) {
+        self.syntax.reset();
+
+        self.folded.clear();
+
+        self.hidden.clear();
+
         if let Some((insert_spaces, tab_size)) = language::detect_indentation(buffer.text()) {
             self.insert_spaces = insert_spaces;
 

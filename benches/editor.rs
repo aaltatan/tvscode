@@ -6,14 +6,16 @@
 use std::hint::black_box;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use editor_core::{Buffer, Range, Selection};
-use editor_tui::app::{App, Dispatcher};
+use editor_tui::app::{App, Dispatcher, Effect};
 use editor_tui::explorer::{self, Child, Explorer};
 use editor_tui::grid::Screen;
+use editor_tui::picker::{Picker, Sources};
 use editor_tui::render;
 
 const LINE: &str = "    let value = compute(index, &mut state); // some typical source text\n";
@@ -213,5 +215,191 @@ fn folders(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, startup, edit_latency, large_file, folders);
+fn navigation(c: &mut Criterion) {
+    // Quick open on a 100,000 file project: open it and type a query, until the first
+    // results are ready to draw. Matching runs on nucleo's threads.
+    let files: Arc<Vec<PathBuf>> = Arc::new(
+        (0..100_000)
+            .map(|i| PathBuf::from(format!("src/module{}/part{}/file{i}.rs", i % 97, i % 13)))
+            .collect(),
+    );
+
+    let mut group = c.benchmark_group("quick_open");
+
+    group.sample_size(20);
+
+    group.bench_function("first_results_100k", |b| {
+        b.iter(|| {
+            let sources = Sources {
+                files: Arc::clone(&files),
+                root: None,
+                recent_files: Vec::new(),
+                commands: Vec::new(),
+                recent_commands: Vec::new(),
+                cursor: None,
+            };
+
+            let mut picker = Picker::new("", sources, Arc::new(|| {}));
+
+            picker.input.type_text("file42").unwrap();
+
+            picker.refresh();
+
+            while picker.is_empty() && picker.busy() {
+                picker.tick(1);
+            }
+
+            black_box(picker.rows(0, 15).len())
+        })
+    });
+
+    group.finish();
+
+    // Typing into the find widget with a 1 GB file open: the UI thread only starts a search
+    // (a rope snapshot) and draws; the search itself runs on another thread.
+    let Some(path) = test_file("1gb.txt") else {
+        return;
+    };
+
+    let mut app = app_with("");
+
+    app.active_editor_mut()
+        .unwrap()
+        .replace_buffer(Buffer::load(&path).unwrap());
+
+    let mut dispatcher = Dispatcher::with_defaults();
+
+    dispatcher.run(&mut app, "actions.find", None);
+
+    let mut screen = Screen::new(200, 60);
+
+    let keys = [
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    ];
+
+    let mut n = 0;
+
+    // Typing and deleting in turn keeps the query a realistic length.
+    c.bench_function("find/keystroke_1gb", |b| {
+        b.iter(|| {
+            n += 1;
+
+            dispatcher.handle_key(&mut app, keys[n % 2]);
+
+            // Started searches are dropped here; each keystroke cancels the previous one.
+            black_box(app.take_effects().len());
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+        })
+    });
+}
+
+/// A Rust file of about `bytes`.
+fn rust_source(bytes: usize) -> String {
+    let unit = "/// Doc comment.\npub fn compute(index: usize, state: &mut Vec<u32>) -> Option<u32> {\n    if index > 10 {\n        let value = state.get(index).copied()?;\n        return Some(value * 2 + \"text\".len() as u32);\n    }\n    None\n}\n\n";
+
+    unit.repeat(bytes / unit.len() + 1)
+}
+
+/// Runs the queued syntax jobs here, so the app holds a parsed tree.
+fn parse_now(app: &mut App) {
+    for _ in 0..4 {
+        for effect in app.take_effects() {
+            if let Effect::Job(job) = effect {
+                let msg = job.run(&|m| app_msgs_ignored(m));
+
+                app.handle(msg);
+            }
+        }
+
+        app.request_syntax();
+    }
+}
+
+fn app_msgs_ignored(_: editor_tui::app::Msg) {}
+
+fn syntax(c: &mut Criterion) {
+    let source = rust_source(2 * 1024 * 1024);
+
+    // Startup with a Rust file: no grammar loads before the first frame.
+    c.bench_function("startup/first_paint_rust", |b| {
+        b.iter(|| {
+            let mut app =
+                App::with_buffer(PathBuf::from("a.rs"), Buffer::from_text(&source[..4096]));
+
+            let mut screen = Screen::new(200, 60);
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+            black_box((app.take_effects().len(), screen))
+        })
+    });
+
+    // A keystroke in a parsed and highlighted 2 MB Rust file. The parse it asks for runs on
+    // another thread, so the UI thread only maps spans, snapshots the text and draws.
+    let mut app = App::with_buffer(PathBuf::from("a.rs"), Buffer::from_text(&source));
+
+    let mut screen = Screen::new(200, 60);
+
+    render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+    parse_now(&mut app);
+
+    assert!(
+        app.active_editor().unwrap().syntax().tree().is_some(),
+        "the file is parsed before measuring"
+    );
+
+    let mut dispatcher = Dispatcher::with_defaults();
+
+    let keys = [
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    ];
+
+    let mut n = 0;
+
+    c.bench_function("edit/keystroke_rust_highlighted_2mb", |b| {
+        b.iter(|| {
+            n += 1;
+
+            dispatcher.handle_key(&mut app, keys[n % 2]);
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+            app.request_syntax();
+
+            // The background parse is dropped here; the request is what the UI thread pays.
+            black_box(app.take_effects().len());
+        })
+    });
+
+    // For reference: a full parse and highlight on the background thread.
+    let mut group = c.benchmark_group("background");
+
+    group.sample_size(10);
+
+    group.bench_function("parse_rust_2mb", |b| {
+        b.iter(|| {
+            let mut app = App::with_buffer(PathBuf::from("a.rs"), Buffer::from_text(&source));
+
+            parse_now(&mut app);
+
+            black_box(app.active_editor().unwrap().syntax().spans().len())
+        })
+    });
+
+    group.finish();
+}
+
+criterion_group!(
+    benches,
+    startup,
+    edit_latency,
+    large_file,
+    folders,
+    navigation,
+    syntax
+);
 criterion_main!(benches);

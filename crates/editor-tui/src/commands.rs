@@ -4,7 +4,9 @@ use editor_core::Registry;
 use editor_core::command::register_editor_commands;
 
 use crate::app::{App, Effect, Focus};
+use crate::find::Field;
 use crate::layout::Direction;
+use crate::search_view::{self, Row};
 use crate::tabs::Group;
 
 type Handler = fn(&mut App);
@@ -267,7 +269,13 @@ const WORKBENCH: &[(&str, Handler)] = &[
         explorer(app, App::explorer_open_to_side)
     }),
     ("list.select", |app| {
-        explorer(app, |a| a.explorer_open(true, true))
+        explorer(app, |a| a.explorer_open(true, true));
+
+        results(app, |a| {
+            if let Some(row @ Row::Match(..)) = a.search.selected() {
+                a.open_search_result(row, true);
+            }
+        });
     }),
     ("explorer.openAndPassFocus", |app| {
         explorer(app, |a| a.explorer_open(false, true))
@@ -290,43 +298,133 @@ const WORKBENCH: &[(&str, Handler)] = &[
     ("list.collapseAll", |app| {
         explorer(app, |a| a.explorer.collapse_all())
     }),
-    ("list.focusDown", |app| {
-        explorer(app, |a| a.explorer.move_by(1))
-    }),
-    ("list.focusUp", |app| {
-        explorer(app, |a| a.explorer.move_by(-1))
-    }),
-    ("list.focusFirst", |app| {
-        explorer(app, |a| a.explorer.cursor = 0)
-    }),
-    ("list.focusLast", |app| {
-        explorer(app, |a| a.explorer.move_by(isize::MAX / 2))
-    }),
+    ("list.focusDown", |app| list_move(app, 1)),
+    ("list.focusUp", |app| list_move(app, -1)),
+    ("list.focusFirst", |app| list_move(app, isize::MIN / 2)),
+    ("list.focusLast", |app| list_move(app, isize::MAX / 2)),
     ("list.focusPageDown", |app| {
-        explorer(app, |a| {
-            a.explorer.move_by(a.explorer.height.max(1) as isize)
-        })
+        let page = app.explorer.height.max(app.search.height).max(1) as isize;
+
+        list_move(app, page)
     }),
     ("list.focusPageUp", |app| {
-        explorer(app, |a| {
-            a.explorer.move_by(-(a.explorer.height.max(1) as isize))
-        })
+        let page = app.explorer.height.max(app.search.height).max(1) as isize;
+
+        list_move(app, -page)
     }),
     // Nothing is multi-selected, so clearing the selection does nothing.
     ("list.clear", |_| {}),
-    // The quick-input box.
-    ("quickInput.accept", App::accept_quick_input),
-    ("quickInput.hide", App::hide_quick_input),
-    ("workbench.action.closeQuickOpen", App::hide_quick_input),
-    (
-        "workbench.action.acceptSelectedQuickOpenItem",
-        App::accept_quick_input,
-    ),
+    // The quick-input box and the picker.
+    ("quickInput.accept", accept),
+    ("workbench.action.acceptSelectedQuickOpenItem", accept),
+    ("quickInput.hide", hide),
+    ("workbench.action.closeQuickOpen", hide),
     ("quickInput.next", |app| quick_move(app, 1)),
     ("quickInput.previous", |app| quick_move(app, -1)),
     ("quickInput.first", |app| quick_move(app, isize::MIN / 2)),
     ("quickInput.last", |app| quick_move(app, isize::MAX / 2)),
+    ("quickInput.pageNext", |app| quick_move(app, PICKER_PAGE)),
+    ("quickInput.pagePrevious", |app| {
+        quick_move(app, -PICKER_PAGE)
+    }),
+    (
+        "workbench.action.quickOpenNavigateNextInFilePicker",
+        |app| quick_move(app, 1),
+    ),
+    (
+        "workbench.action.quickOpenNavigatePreviousInFilePicker",
+        |app| quick_move(app, -1),
+    ),
+    // Quick open.
+    ("workbench.action.quickOpen", |app| app.open_picker("")),
+    ("workbench.action.showCommands", |app| app.open_picker(">")),
+    ("workbench.action.gotoLine", |app| app.open_picker(":")),
+    ("workbench.action.gotoSymbol", |app| app.open_picker("@")),
+    // Find in the editor.
+    ("actions.find", |app| app.find_start(false)),
+    ("actions.findWithSelection", |app| app.find_start(false)),
+    ("editor.action.startFindReplaceAction", |app| {
+        app.find_start(true)
+    }),
+    ("closeFindWidget", App::find_close),
+    ("editor.action.nextMatchFindAction", |app| {
+        app.find_step(true)
+    }),
+    ("editor.action.previousMatchFindAction", |app| {
+        app.find_step(false)
+    }),
+    ("editor.action.nextSelectionMatchFindAction", |app| {
+        app.find_selection_step(true)
+    }),
+    ("editor.action.previousSelectionMatchFindAction", |app| {
+        app.find_selection_step(false)
+    }),
+    (
+        "editor.action.selectAllMatches",
+        App::select_all_find_matches,
+    ),
+    ("editor.action.replaceOne", App::replace_one),
+    ("editor.action.replaceAll", App::replace_all_in_editor),
+    ("toggleFindCaseSensitive", |app| app.find.match_case ^= true),
+    ("toggleFindWholeWord", |app| app.find.whole_word ^= true),
+    ("toggleFindRegex", |app| app.find.regex ^= true),
+    ("togglePreserveCase", |app| app.find.preserve_case ^= true),
+    // Search across files.
+    ("workbench.action.findInFiles", |app| app.show_search(false)),
+    ("workbench.action.replaceInFiles", |app| {
+        app.show_search(true)
+    }),
+    ("workbench.view.search", |app| {
+        if app.search_focused() {
+            app.focus = Focus::Editor;
+        } else {
+            app.show_search(false);
+        }
+    }),
+    ("toggleSearchCaseSensitive", |app| {
+        app.search.match_case ^= true
+    }),
+    ("toggleSearchWholeWord", |app| app.search.whole_word ^= true),
+    ("toggleSearchRegex", |app| app.search.regex ^= true),
+    ("toggleSearchPreserveCase", |app| {
+        app.search.preserve_case ^= true
+    }),
+    ("search.action.focusNextSearchResult", |app| {
+        app.search_step(true)
+    }),
+    ("search.action.focusPreviousSearchResult", |app| {
+        app.search_step(false)
+    }),
+    ("search.action.openResult", |app| {
+        results(app, |a| {
+            if let Some(row @ Row::Match(..)) = a.search.selected() {
+                a.open_search_result(row, true);
+            }
+        })
+    }),
+    ("search.action.openResultToSide", |app| {
+        results(app, |a| {
+            if let Some(row @ Row::Match(..)) = a.search.selected() {
+                a.split(Direction::Right);
+
+                a.open_search_result(row, true);
+            }
+        })
+    }),
+    ("search.action.replaceAll", App::prompt_replace_in_files),
+    // Tab and Shift+Tab between the inputs of the find widget and the Search view.
+    ("tvscode.focusNextInput", |app| next_input(app, true)),
+    ("tvscode.focusPreviousInput", |app| next_input(app, false)),
+    // Navigation history.
+    ("workbench.action.selectTheme", App::select_theme),
+    ("workbench.action.navigateBack", |app| app.navigate(true)),
+    ("workbench.action.navigateForward", |app| {
+        app.navigate(false)
+    }),
 ];
+
+/// Rows `quickInput.pageNext` moves; the picker shows this many.
+pub const PICKER_PAGE: isize = 15;
 
 const OPEN_EDITOR_AT: [&str; 9] = [
     "workbench.action.openEditorAtIndex1",
@@ -467,5 +565,57 @@ fn quick_move(app: &mut App, by: isize) {
         } else {
             q.move_by(by);
         }
+    } else {
+        app.picker_move(by);
+    }
+}
+
+/// Runs a command on the Search view's results only while they have focus.
+fn results(app: &mut App, f: impl FnOnce(&mut App)) {
+    if app.search_focused() && app.search.field == search_view::Field::Results {
+        f(app);
+    }
+}
+
+/// `list.focus*` in whichever list has focus.
+fn list_move(app: &mut App, by: isize) {
+    explorer(app, |a| match by {
+        isize::MIN..-1000 => a.explorer.cursor = 0,
+        _ => a.explorer.move_by(by),
+    });
+
+    results(app, |a| match by {
+        isize::MIN..-1000 => a.search.cursor = 0,
+        _ => a.search.move_by(by),
+    });
+}
+
+fn accept(app: &mut App) {
+    if app.quick_input.is_some() {
+        app.accept_quick_input();
+    } else {
+        app.accept_picker();
+    }
+}
+
+fn hide(app: &mut App) {
+    if app.quick_input.is_some() {
+        app.hide_quick_input();
+    } else {
+        app.hide_picker();
+    }
+}
+
+/// Moves focus between the inputs of the focused widget.
+fn next_input(app: &mut App, forward: bool) {
+    if app.search_focused() {
+        app.search.field = app.search.field.next(app.search.replace_visible, forward);
+    } else if app.find.visible
+        && let Some(field) = app.find.field
+    {
+        app.find.field = Some(match field {
+            Field::Find if app.find.replace_visible => Field::Replace,
+            _ => Field::Find,
+        });
     }
 }

@@ -26,13 +26,24 @@ pub enum Accept {
     Delete(PathBuf),
     /// Saving over a file that changed on disk.
     Overwrite(DocId),
+    /// Replacing every Search view result.
+    ReplaceInFiles,
+    /// A colour theme: the built-in's name, or a theme file, by item.
+    Theme(Vec<ThemeChoice>),
+}
+
+/// A colour theme the theme picker offers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Builtin(&'static str),
+    File(PathBuf),
 }
 
 pub struct QuickInput {
     pub title: String,
     /// The text field, or `None` for a list of choices.
     pub input: Option<Editor>,
-    pub items: Vec<&'static str>,
+    pub items: Vec<String>,
     pub selected: usize,
     pub accept: Accept,
 }
@@ -53,11 +64,11 @@ impl QuickInput {
         }
     }
 
-    pub fn pick(title: String, items: Vec<&'static str>, accept: Accept) -> Self {
+    pub fn pick(title: String, items: Vec<&str>, accept: Accept) -> Self {
         Self {
             title,
             input: None,
-            items,
+            items: items.into_iter().map(String::from).collect(),
             selected: 0,
             accept,
         }
@@ -71,8 +82,8 @@ impl QuickInput {
             .unwrap_or_default()
     }
 
-    pub fn choice(&self) -> Option<&'static str> {
-        self.items.get(self.selected).copied()
+    pub fn choice(&self) -> Option<&str> {
+        self.items.get(self.selected).map(String::as_str)
     }
 
     /// `quickInput.next` and `previous`, wrapping like VS Code.

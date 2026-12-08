@@ -4,12 +4,18 @@ pub mod app;
 pub mod clipboard;
 mod commands;
 pub mod explorer;
+pub mod find;
+mod go;
 pub mod grid;
 pub mod input;
 pub mod layout;
+pub mod picker;
 pub mod quick_input;
 pub mod render;
+pub mod search_view;
+pub mod state;
 pub mod tabs;
+mod titles;
 pub mod watch;
 mod workbench;
 

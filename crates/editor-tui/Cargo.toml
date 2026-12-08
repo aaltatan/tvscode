@@ -20,7 +20,10 @@ workspace = true
 arboard = { version = "3.7.0", default-features = false }
 crossterm = "0.29.0"
 editor-core = { version = "0.1.0", path = "../editor-core" }
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
 ignore = "0.4.35"
+nucleo = "0.5.0"
 serde_json = "1.0.157"
 trash = "5.4.0"
 unicode-segmentation = "1.13.3"

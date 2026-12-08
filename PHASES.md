@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 4**
+**Current phase: 7**
 
 ---
 
@@ -118,15 +118,15 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** find anything fast.
 
-- [ ] Shared picker component: input, fuzzy filtering with `nucleo`, results streamed from a background thread
-- [ ] Quick open (`Ctrl+P`) with recent files first
-- [ ] Command palette (`Ctrl+Shift+P`) showing keybindings beside commands
-- [ ] Go to line (`Ctrl+G`), and the `:`, `@`, `>` prefixes inside quick open
-- [ ] Find in file: incremental, case, whole word, regex, match count, next and previous, find from selection
-- [ ] Replace and replace all, with regex capture groups and preserve case
-- [ ] Search across files using ripgrep's library crates, results streamed, include and exclude globs
-- [ ] Replace across files
-- [ ] Navigate back and forward through cursor history (`Alt+Left/Right`)
+- [x] Shared picker component: input, fuzzy filtering with `nucleo`, results streamed from a background thread
+- [x] Quick open (`Ctrl+P`) with recent files first
+- [x] Command palette (`Ctrl+Shift+P`) showing keybindings beside commands
+- [x] Go to line (`Ctrl+G`), and the `:`, `@`, `>` prefixes inside quick open
+- [x] Find in file: incremental, case, whole word, regex, match count, next and previous, find from selection
+- [x] Replace and replace all, with regex capture groups and preserve case
+- [x] Search across files using ripgrep's library crates, results streamed, include and exclude globs
+- [x] Replace across files
+- [x] Navigate back and forward through cursor history (`Alt+Left/Right`)
 
 **Done when:**
 - Quick open shows first results within one frame on a 100,000 file project.
@@ -138,17 +138,17 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** it looks like a code editor.
 
-- [ ] tree-sitter integration with incremental reparse on edit
-- [ ] Parsing off the UI thread for large files, viewport-first highlighting
-- [ ] Language detection by extension, file name and shebang
-- [ ] Initial grammars: Rust, Python, JavaScript, TypeScript, JSON, TOML, YAML, Markdown, HTML, CSS, C, C++, Go, Bash
-- [ ] Theme format and loader, with import of VS Code colour theme JSON
-- [ ] Default dark and light themes
-- [ ] Bracket matching and jump to bracket (`Ctrl+Shift+\`)
-- [ ] Bracket pair colourization, indent guides
-- [ ] Go to symbol in file (`Ctrl+Shift+O`) from tree-sitter queries
-- [ ] Code folding from syntax tree, with fold commands
-- [ ] Syntax-aware expand selection
+- [x] tree-sitter integration with incremental reparse on edit
+- [x] Parsing off the UI thread for large files, viewport-first highlighting
+- [x] Language detection by extension, file name and shebang
+- [x] Initial grammars: Rust, Python, JavaScript, TypeScript, JSON, TOML, YAML, Markdown, HTML, CSS, C, C++, Go, Bash
+- [x] Theme format and loader, with import of VS Code colour theme JSON
+- [x] Default dark and light themes
+- [x] Bracket matching and jump to bracket (`Ctrl+Shift+\`)
+- [x] Bracket pair colourization, indent guides
+- [x] Go to symbol in file (`Ctrl+Shift+O`) from tree-sitter queries
+- [x] Code folding from syntax tree, with fold commands
+- [x] Syntax-aware expand selection
 
 **Done when:**
 - Highlighting never appears on the keystroke path in a profile.

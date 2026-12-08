@@ -21,6 +21,10 @@ fn editor_from(lang: Language, before: &str) -> Editor {
 
     editor.view.height = 3;
 
+    if let Some(request) = editor.syntax_request() {
+        editor.apply_syntax(request.run(&|_| {}));
+    }
+
     editor
 }
 
@@ -38,6 +42,11 @@ fn step(editor: &mut Editor, step: &str) {
     }
 
     editor.run_search_now();
+
+    // Parse here, as the app does on a background thread between commands.
+    if let Some(request) = editor.syntax_request() {
+        editor.apply_syntax(request.run(&|_| {}));
+    }
 }
 
 fn render(editor: &Editor) -> String {
@@ -644,4 +653,104 @@ fn reload_is_an_undoable_edit() {
     assert!(!editor.reload(stale, None, editor.version() + 100));
 
     assert_eq!(editor.text().to_string(), "one\ntwo\n");
+}
+
+#[test]
+fn syntax_aware_selection_and_brackets() {
+    let expand = "editor.action.smartSelect.expand";
+
+    let jump = "editor.action.jumpToBracket";
+
+    check_in(
+        rust(),
+        &[
+            // Word, then the call's arguments, then the call, ...
+            (
+                "fn a() { f(x|y, z); }\n",
+                expand,
+                "fn a() { f([xy|, z); }\n",
+            ),
+            (
+                "fn a() { f(x|y, z); }\n",
+                &format!("{expand} {expand}"),
+                "fn a() { f[(xy, z)|; }\n",
+            ),
+            (
+                "fn a() { f(x|y, z); }\n",
+                &format!("{expand} {expand} {expand}"),
+                "fn a() { [f(xy, z)|; }\n",
+            ),
+            // On a bracket, to its partner and back; inside, to the enclosing opening bracket.
+            ("fn a() |{ x }\n", jump, "fn a() { x |}\n"),
+            ("fn a() { x |}\n", jump, "fn a() |{ x }\n"),
+            ("fn a() { x| }\n", jump, "fn a() |{ x }\n"),
+        ],
+    );
+}
+
+#[test]
+fn folding_hides_lines_from_view_and_movement() {
+    let text = "fn a() {\n    if x {\n        y();\n    }\n}\nfn b() {\n    z();\n}\n";
+
+    // Cursor on line 2 (`y();`).
+    let mut editor = editor_from(rust(), &text.replacen("y()", "|y()", 1));
+
+    editor.view.height = 10;
+
+    let visible = |e: &Editor| e.visible_lines(0, 20);
+
+    // The innermost region, `if x { ... }`, folds; the cursor moves to its header line.
+    step(&mut editor, "editor.fold");
+
+    assert_eq!(visible(&editor), [0, 1, 3, 4, 5, 6, 7, 8]);
+
+    assert_eq!(editor.cursor_position().0, 1);
+
+    assert!(editor.is_folded(1));
+
+    // Down skips the hidden line.
+    step(&mut editor, "cursorDown");
+
+    assert_eq!(editor.cursor_position().0, 3);
+
+    step(&mut editor, "cursorUp");
+
+    assert_eq!(editor.cursor_position().0, 1);
+
+    step(&mut editor, "editor.unfold");
+
+    assert_eq!(visible(&editor), (0..=8).collect::<Vec<_>>());
+
+    // Level 1 folds both functions; typing above a fold moves it.
+    step(&mut editor, "editor.foldAll");
+
+    assert_eq!(visible(&editor), [0, 4, 5, 7, 8]);
+
+    step(&mut editor, "cursorTop");
+
+    step(&mut editor, "type:\n");
+
+    assert_eq!(visible(&editor), [0, 1, 5, 6, 8, 9]);
+
+    // A selection landing inside a fold opens it.
+    editor.select(Selection::single(editor.text().line_to_char(3)));
+
+    assert!(!editor.is_hidden(3));
+
+    step(&mut editor, "editor.unfoldAll");
+
+    // Regions holding a cursor stay open.
+    step(&mut editor, "editor.foldLevel2");
+
+    assert_eq!(visible(&editor), (0..=9).collect::<Vec<_>>());
+
+    step(&mut editor, "cursorTop");
+
+    step(&mut editor, "editor.foldLevel2");
+
+    assert_eq!(
+        visible(&editor),
+        [0, 1, 2, 4, 5, 6, 7, 8, 9],
+        "only `if x`, at level 2"
+    );
 }

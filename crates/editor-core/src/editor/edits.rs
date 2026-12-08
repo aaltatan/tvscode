@@ -369,7 +369,7 @@ impl Editor {
     }
 
     /// Char range of the word at or ending at `pos`.
-    pub(super) fn word_range(&self, pos: usize) -> Option<(usize, usize)> {
+    pub(crate) fn word_range(&self, pos: usize) -> Option<(usize, usize)> {
         let line = self.line_of(pos);
 
         let start = self.line_start(line);

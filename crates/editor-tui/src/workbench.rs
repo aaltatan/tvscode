@@ -4,11 +4,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use editor_core::theme::Theme;
 use editor_core::{Buffer, Change, language};
 
-use crate::app::{App, Doc, Focus, FsOp, Job};
+use crate::app::{App, Doc, Focus, FsOp, Job, SideView};
 use crate::layout::{Direction, GroupId};
-use crate::quick_input::{Accept, QuickInput};
+use crate::quick_input::{Accept, QuickInput, ThemeChoice};
 use crate::tabs::{DocId, Group, Tab};
 use crate::watch::Stamp;
 
@@ -95,6 +96,8 @@ impl App {
     pub fn open_file(&mut self, path: PathBuf, preview: bool, focus: bool) {
         let path = std::path::absolute(&path).unwrap_or(path);
 
+        let path_for_recent = path.clone();
+
         let doc = match self
             .docs
             .iter()
@@ -106,13 +109,15 @@ impl App {
 
         self.show_doc(doc, preview);
 
+        self.note_recent_file(path_for_recent);
+
         if focus {
             self.focus = Focus::Editor;
         }
     }
 
     /// Shows a document in the active group, in its existing tab there or a new one.
-    fn show_doc(&mut self, doc: DocId, preview: bool) {
+    pub(crate) fn show_doc(&mut self, doc: DocId, preview: bool) {
         let now = self.tick();
 
         let existing = self.active_group().and_then(|g| g.find(doc));
@@ -159,11 +164,17 @@ impl App {
 
         self.sidebar_visible = true;
 
-        self.files.clear();
+        self.files = Default::default();
 
         self.job(Job::List(root.clone()));
 
         self.job(Job::Scan(root));
+
+        self.side_view = SideView::Explorer;
+
+        self.recent_files.clear();
+
+        self.load_recent();
 
         if self.active_doc().is_none() {
             self.focus = Focus::Explorer;
@@ -187,7 +198,9 @@ impl App {
                 d.editor.replace_buffer(buffer);
 
                 if let Some(path) = &d.path {
-                    d.editor.set_language(language::from_path(path));
+                    let language = language::detect_in(path, d.editor.text());
+
+                    d.editor.set_language(language);
                 }
 
                 d.disk = stamp;
@@ -352,7 +365,9 @@ impl App {
             return;
         };
 
-        d.editor.set_language(language::from_path(&path));
+        let language = language::detect_in(&path, d.editor.text());
+
+        d.editor.set_language(language);
 
         d.path = Some(path);
 
@@ -645,7 +660,11 @@ impl App {
 
         let value = q.value();
 
-        let choice = q.choice().unwrap_or(CANCEL);
+        let choice = q.choice().unwrap_or(CANCEL).to_string();
+
+        let choice = choice.as_str();
+
+        let selected = q.selected;
 
         match q.accept {
             Accept::SaveAs(doc) => {
@@ -746,6 +765,20 @@ impl App {
                 self.job(Job::Fs(FsOp::Delete(path)));
             }
             Accept::Trash(_) | Accept::Delete(_) => {}
+            Accept::Theme(choices) => match choices.get(selected) {
+                Some(ThemeChoice::Builtin(name)) => {
+                    if let Some(theme) = Theme::builtin(name) {
+                        self.theme = theme;
+                    }
+                }
+                Some(ThemeChoice::File(path)) => self.job(Job::LoadTheme(path.clone())),
+                None => {}
+            },
+            Accept::ReplaceInFiles => {
+                if choice == "Replace" {
+                    self.replace_in_files();
+                }
+            }
             Accept::Overwrite(doc) => match choice {
                 "Overwrite" => {
                     if let Some(d) = self.docs.get_mut(&doc) {
@@ -1009,6 +1042,8 @@ impl App {
     pub fn show_explorer(&mut self, focus: bool) {
         self.sidebar_visible = true;
 
+        self.side_view = SideView::Explorer;
+
         if focus {
             self.focus = Focus::Explorer;
         }
@@ -1023,7 +1058,9 @@ impl App {
     }
 
     pub(crate) fn explorer_focused(&self) -> bool {
-        self.focus == Focus::Explorer && self.sidebar_visible
+        self.focus == Focus::Explorer
+            && self.sidebar_visible
+            && self.side_view == SideView::Explorer
     }
 
     pub fn explorer_expand(&mut self) {
@@ -1177,7 +1214,9 @@ impl App {
                             to.join(rest)
                         };
 
-                        d.editor.set_language(language::from_path(&moved));
+                        let language = language::detect_in(&moved, d.editor.text());
+
+                        d.editor.set_language(language);
 
                         d.path = Some(moved);
                     }
@@ -1194,6 +1233,43 @@ impl App {
         if let FsOp::Rename(_, to) | FsOp::NewFolder(to) = &op {
             self.explorer.select_path(to);
         }
+    }
+}
+
+impl App {
+    /// `workbench.action.selectTheme`: lists the user's theme files, then offers them with the
+    /// built-in themes.
+    pub fn select_theme(&mut self) {
+        match &self.config_dir {
+            Some(dir) => self.job(Job::ListThemes(dir.join("themes"))),
+            None => self.themes_listed(Vec::new()),
+        }
+    }
+
+    pub(crate) fn themes_listed(&mut self, files: Vec<(String, PathBuf)>) {
+        let mut choices: Vec<ThemeChoice> =
+            Theme::builtin_names().map(ThemeChoice::Builtin).collect();
+
+        let mut names: Vec<String> = Theme::builtin_names().map(String::from).collect();
+
+        for (name, path) in files {
+            names.push(name);
+
+            choices.push(ThemeChoice::File(path));
+        }
+
+        let mut q = QuickInput::pick(
+            "Select Color Theme".into(),
+            names.iter().map(String::as_str).collect(),
+            Accept::Theme(choices),
+        );
+
+        q.selected = names
+            .iter()
+            .position(|n| *n == self.theme.name)
+            .unwrap_or(0);
+
+        self.quick_input = Some(q);
     }
 }
 

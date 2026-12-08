@@ -37,7 +37,7 @@ impl Editor {
     pub fn cursor_page_up(&mut self, select: bool) {
         let lines = self.page_lines();
 
-        self.view.top = self.view.top.saturating_sub(lines);
+        self.view.top = self.step_visible(self.view.top, -(lines as isize));
 
         self.move_each(select, |e, r| e.vertical(r, -(lines as isize), select));
     }
@@ -45,7 +45,7 @@ impl Editor {
     pub fn cursor_page_down(&mut self, select: bool) {
         let lines = self.page_lines();
 
-        self.view.top = (self.view.top + lines).min(self.last_line());
+        self.view.top = self.step_visible(self.view.top, lines as isize);
 
         self.move_each(select, |e, r| e.vertical(r, lines as isize, select));
     }
@@ -271,7 +271,28 @@ impl Editor {
 
         let goal = r.goal.unwrap_or_else(|| self.visual_col(from));
 
-        let target = self.line_of(from) as isize + lines;
+        let line = self.line_of(from);
+
+        // Folded lines are skipped; at the first or last visible line, to its start or end.
+        if !self.hidden.is_empty() {
+            let target = self.step_visible(line, lines);
+
+            if target == line && lines != 0 {
+                let edge = if lines < 0 {
+                    self.line_start(line)
+                } else {
+                    self.line_end(line)
+                };
+
+                return (edge, None);
+            }
+
+            let col = text::char_at_col(&self.content(target), goal, self.tab_size);
+
+            return (self.line_start(target) + col, Some(goal));
+        }
+
+        let target = line as isize + lines;
 
         if target < 0 {
             return (0, None);

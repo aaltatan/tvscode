@@ -180,6 +180,29 @@ pub const EDITOR_COMMANDS: &[(&str, EditorFn)] = &[
     ("editor.action.smartSelect.shrink", |e, _| {
         ok(e.shrink_selection())
     }),
+    (
+        "editor.action.jumpToBracket",
+        |e, _| ok(e.jump_to_bracket()),
+    ),
+    ("editor.fold", |e, _| ok(e.fold())),
+    ("editor.unfold", |e, _| ok(e.unfold())),
+    ("editor.toggleFold", |e, _| ok(e.toggle_fold())),
+    (
+        "editor.foldRecursively",
+        |e, _| ok(e.fold_recursively(true)),
+    ),
+    ("editor.unfoldRecursively", |e, _| {
+        ok(e.fold_recursively(false))
+    }),
+    ("editor.foldAll", |e, _| ok(e.fold_all())),
+    ("editor.unfoldAll", |e, _| ok(e.unfold_all())),
+    ("editor.foldLevel1", |e, _| ok(e.fold_level(1))),
+    ("editor.foldLevel2", |e, _| ok(e.fold_level(2))),
+    ("editor.foldLevel3", |e, _| ok(e.fold_level(3))),
+    ("editor.foldLevel4", |e, _| ok(e.fold_level(4))),
+    ("editor.foldLevel5", |e, _| ok(e.fold_level(5))),
+    ("editor.foldLevel6", |e, _| ok(e.fold_level(6))),
+    ("editor.foldLevel7", |e, _| ok(e.fold_level(7))),
     ("removeSecondaryCursors", |e, _| {
         ok(e.remove_secondary_cursors())
     }),

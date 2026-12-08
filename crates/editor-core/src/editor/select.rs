@@ -14,6 +14,9 @@ enum SearchKind {
     MoveNext,
     /// `Ctrl+Shift+L`: select every match.
     SelectAll,
+    /// The find widget's next or previous match, replacing the selection.
+    Next,
+    Prev,
 }
 
 /// A search for a multi-cursor command, on a snapshot of the text.
@@ -39,6 +42,9 @@ impl SearchRequest {
     pub fn run(self) -> SearchResult {
         let matches = match self.kind {
             SearchKind::SelectAll => search::find_all(&self.text, &self.query),
+            SearchKind::Prev => search::find_prev(&self.text, &self.query, self.from)
+                .into_iter()
+                .collect(),
             _ => search::find_next(&self.text, &self.query, self.from)
                 .into_iter()
                 .collect(),
@@ -89,6 +95,46 @@ impl Editor {
         }
     }
 
+    /// Asks for the find widget's next (or previous) match, searched off the UI thread.
+    pub fn find_request(&mut self, query: Query, forward: bool) {
+        let primary = self.selection.primary();
+
+        self.request = Some(SearchRequest {
+            text: self.text().clone(),
+            query,
+            from: if forward {
+                primary.end()
+            } else {
+                primary.start()
+            },
+            kind: if forward {
+                SearchKind::Next
+            } else {
+                SearchKind::Prev
+            },
+            version: self.version(),
+        });
+    }
+
+    /// What the find widget starts with: the selection when it is on one line, else the word
+    /// at the cursor (VS Code's `seedSearchStringFromSelection: always`).
+    pub fn search_seed(&self) -> Option<String> {
+        let primary = self.selection.primary();
+
+        if primary.is_empty() {
+            let (start, end) = self.word_range(primary.head)?;
+
+            return Some(self.text().slice(start..end).to_string());
+        }
+
+        let text = self
+            .text()
+            .slice(primary.start()..primary.end())
+            .to_string();
+
+        (!text.contains(['\n', '\r'])).then_some(text)
+    }
+
     /// `editor.action.selectHighlights`.
     pub fn select_all_matches(&mut self) {
         let query = self.find_session.clone().or_else(|| self.session_query());
@@ -112,21 +158,20 @@ impl Editor {
         if primary.is_empty() {
             let (start, end) = self.word_range(primary.head)?;
 
-            return Some(Query {
-                text: self.text().slice(start..end).to_string(),
-                match_case: true,
-                whole_word: true,
-            });
+            return Some(Query::literal(
+                self.text().slice(start..end).to_string(),
+                true,
+                true,
+            ));
         }
 
-        Some(Query {
-            text: self
-                .text()
+        Some(Query::literal(
+            self.text()
                 .slice(primary.start()..primary.end())
                 .to_string(),
-            match_case: false,
-            whole_word: false,
-        })
+            false,
+            false,
+        ))
     }
 
     fn expand_empty_to_words(&mut self) {
@@ -153,6 +198,14 @@ impl Editor {
 
         let primary = self.selection.primary();
 
+        if matches!(result.kind, SearchKind::Next | SearchKind::Prev) {
+            let (start, end) = result.matches[0];
+
+            self.select(Selection::new(vec![Range::new(start, end)], 0));
+
+            return;
+        }
+
         let new_primary = match result.kind {
             SearchKind::AddNext | SearchKind::MoveNext => {
                 let (start, end) = result.matches[0];
@@ -165,7 +218,7 @@ impl Editor {
 
                 ranges.len() - 1
             }
-            SearchKind::SelectAll => {
+            SearchKind::Next | SearchKind::Prev | SearchKind::SelectAll => {
                 ranges = result
                     .matches
                     .iter()
@@ -271,7 +324,7 @@ impl Editor {
         self.select(Selection::new(ranges, self.selection.primary_index()));
     }
 
-    /// `editor.action.smartSelect.expand` without syntax: word, then line, then document.
+    /// `editor.action.smartSelect.expand`: the word, then syntax nodes, lines and the document.
     pub fn expand_selection(&mut self) {
         let mut stack = std::mem::take(&mut self.expand_stack);
 
@@ -292,10 +345,16 @@ impl Editor {
 
                 let current = (r.start(), r.end());
 
-                let next = [word, Some(line_range), Some((0, len))]
+                let node = self.syntax.tree().and_then(|t| {
+                    crate::syntax::enclosing_node(t, self.text(), current.0, current.1)
+                });
+
+                // The smallest of the word, the syntax node, the line and the document.
+                let next = [word, node, Some(line_range), Some((0, len))]
                     .into_iter()
                     .flatten()
-                    .find(|&(s, e)| s <= current.0 && current.1 <= e && (s, e) != current)
+                    .filter(|&(s, e)| s <= current.0 && current.1 <= e && (s, e) != current)
+                    .min_by_key(|&(s, e)| e - s)
                     .unwrap_or((0, len));
 
                 Range::new(next.0, next.1)

@@ -4,11 +4,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use editor_core::Rope;
 use editor_core::change::diff;
 use editor_core::keybinding::{Keymap, Resolution, default_layers};
+use editor_core::search::{self as text_search, Query};
+use editor_core::syntax::{SyntaxRequest, SyntaxResult};
 use editor_core::{
     Buffer, Change, ClipboardData, ContextKeys, Editor, KeyCombo, Registry, SearchRequest,
     SearchResult,
@@ -17,9 +21,13 @@ use serde_json::json;
 
 use crate::commands;
 use crate::explorer::{self, Child, Explorer};
+use crate::find::{self, Field, FindWidget};
 use crate::input::{self, Keyboard};
 use crate::layout::{GroupId, Layout};
+use crate::picker::{Entry, Picker};
 use crate::quick_input::QuickInput;
+use crate::search_view::{self, FileMatches, Params, SearchView};
+use crate::state;
 use crate::tabs::{DocId, Group};
 use crate::watch::{self, Stamp};
 
@@ -56,6 +64,53 @@ pub enum Msg {
     },
     /// Watched paths whose modified time or size changed.
     Changed(Vec<(PathBuf, Stamp)>),
+    /// Matches for the find widget; `None` when cancelled.
+    Found {
+        doc: DocId,
+        version: u64,
+        query: Query,
+        result: Option<(Vec<(usize, usize)>, bool)>,
+    },
+    /// Changes for a replace-all in one document.
+    Replaced {
+        doc: DocId,
+        version: u64,
+        changes: Option<Vec<Change>>,
+        save: bool,
+    },
+    /// One file's matches from a search across files.
+    SearchFile {
+        generation: u64,
+        file: FileMatches,
+    },
+    SearchDone {
+        generation: u64,
+        result: Result<bool, String>,
+    },
+    /// Matches replaced in files that were not open, and the errors.
+    ReplacedFiles {
+        count: usize,
+        errors: Vec<String>,
+    },
+    RecentLoaded {
+        key: String,
+        files: Vec<PathBuf>,
+    },
+    /// The symbols of a document, for Go to Symbol.
+    Symbols {
+        doc: DocId,
+        symbols: Vec<editor_core::syntax::Symbol>,
+    },
+    /// User theme files: names and paths.
+    Themes(Vec<(String, PathBuf)>),
+    ThemeLoaded(Result<editor_core::theme::Theme, String>),
+    /// A parse and highlight finished (or its viewport-first part).
+    Syntax {
+        doc: DocId,
+        result: SyntaxResult,
+    },
+    /// The picker's matcher has new results.
+    Tick,
 }
 
 /// Work a command asks for that happens outside the UI thread or outside the app.
@@ -95,10 +150,61 @@ pub enum Job {
     List(PathBuf),
     Scan(PathBuf),
     Fs(FsOp),
+    Find {
+        doc: DocId,
+        version: u64,
+        text: Rope,
+        query: Query,
+        cancel: Arc<AtomicBool>,
+    },
+    ReplaceAll {
+        doc: DocId,
+        version: u64,
+        text: Rope,
+        query: Query,
+        replace: String,
+        preserve_case: bool,
+        save: bool,
+    },
+    /// Streams `Msg::SearchFile` for each file with matches, then ends with `Msg::SearchDone`.
+    SearchFiles {
+        generation: u64,
+        root: PathBuf,
+        params: Params,
+        cancel: Arc<AtomicBool>,
+    },
+    ReplaceFiles {
+        paths: Vec<PathBuf>,
+        query: Query,
+        replace: String,
+        preserve_case: bool,
+    },
+    LoadRecent {
+        file: PathBuf,
+        key: String,
+    },
+    Syntax {
+        doc: DocId,
+        request: SyntaxRequest,
+    },
+    Symbols {
+        doc: DocId,
+        language: &'static str,
+        tree: editor_core::syntax::Tree,
+        text: Rope,
+    },
+    ListThemes(PathBuf),
+    LoadTheme(PathBuf),
+    SaveRecent {
+        file: PathBuf,
+        key: String,
+        files: Vec<PathBuf>,
+    },
 }
 
 impl Job {
-    pub fn run(self) -> Msg {
+    /// Runs the job. Jobs that stream results send them through `partial` as they go.
+    pub fn run(self, partial: &(dyn Fn(Msg) + Sync)) -> Msg {
         match self {
             Job::Load { doc, path } => Msg::Loaded {
                 doc,
@@ -141,6 +247,93 @@ impl Job {
                 result: op.run(),
                 op,
             },
+            Job::Find {
+                doc,
+                version,
+                text,
+                query,
+                cancel,
+            } => Msg::Found {
+                result: text_search::find_limited(&text, &query, find::MATCH_LIMIT, &cancel),
+                doc,
+                version,
+                query,
+            },
+            Job::ReplaceAll {
+                doc,
+                version,
+                text,
+                query,
+                replace,
+                preserve_case,
+                save,
+            } => Msg::Replaced {
+                doc,
+                version,
+                changes: text_search::replace_all(
+                    &text,
+                    &query,
+                    &replace,
+                    preserve_case,
+                    &AtomicBool::new(false),
+                ),
+                save,
+            },
+            Job::SearchFiles {
+                generation,
+                root,
+                params,
+                cancel,
+            } => Msg::SearchDone {
+                generation,
+                result: search_view::search_files(&root, &params, &cancel, &|file| {
+                    partial(Msg::SearchFile { generation, file });
+                }),
+            },
+            Job::ReplaceFiles {
+                paths,
+                query,
+                replace,
+                preserve_case,
+            } => {
+                let mut count = 0;
+
+                let mut errors = Vec::new();
+
+                for path in paths {
+                    match search_view::replace_in_file(&path, &query, &replace, preserve_case) {
+                        Ok(n) => count += n,
+                        Err(e) => errors.push(format!("{}: {e}", path.display())),
+                    }
+                }
+
+                Msg::ReplacedFiles { count, errors }
+            }
+            Job::Symbols {
+                doc,
+                language,
+                tree,
+                text,
+            } => Msg::Symbols {
+                doc,
+                symbols: editor_core::syntax::symbols(language, &tree, &text),
+            },
+            Job::ListThemes(dir) => Msg::Themes(state::list_themes(&dir)),
+            Job::LoadTheme(path) => Msg::ThemeLoaded(state::load_theme(&path)),
+            Job::Syntax { doc, request } => Msg::Syntax {
+                doc,
+                result: request.run(&|result| partial(Msg::Syntax { doc, result })),
+            },
+            Job::LoadRecent { file, key } => Msg::RecentLoaded {
+                files: state::load_recent(&file, &key),
+                key,
+            },
+            Job::SaveRecent { file, key, files } => {
+                // Losing the recent list is not worth bothering the user about.
+                let _ = state::save_recent(&file, &key, &files);
+
+                Msg::Tick
+            }
         }
     }
 }
@@ -257,6 +450,14 @@ impl Doc {
 pub enum Focus {
     Editor,
     Explorer,
+    Search,
+}
+
+/// Which view the side bar shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideView {
+    Explorer,
+    Search,
 }
 
 pub struct App {
@@ -270,9 +471,33 @@ pub struct App {
     /// Only the active group is shown.
     pub maximized: bool,
     pub explorer: Explorer,
+    pub search: SearchView,
     pub sidebar_visible: bool,
+    pub side_view: SideView,
     pub focus: Focus,
     pub quick_input: Option<QuickInput>,
+    pub picker: Option<Picker>,
+    pub find: FindWidget,
+    /// Where the cursor was before Go to Line started previewing.
+    pub(crate) line_preview: Option<(DocId, editor_core::Selection)>,
+    /// A match to select once its document has loaded: line and char columns.
+    pub(crate) pending_reveal: Option<(DocId, usize, (usize, usize))>,
+    /// A command chosen in the palette, run after the current one.
+    pub(crate) pending_command: Option<&'static str>,
+    /// Command palette entries, built once from the titles, registry and keymap.
+    pub(crate) palette: Vec<Entry>,
+    /// The colour theme; Dark+ until another is chosen.
+    pub theme: editor_core::theme::Theme,
+    /// User configuration: themes live in its `themes` folder.
+    pub config_dir: Option<PathBuf>,
+    pub(crate) recent_files: Vec<PathBuf>,
+    pub(crate) recent_commands: Vec<&'static str>,
+    /// Where recent files are kept between runs; `None` keeps them in memory only.
+    pub state_file: Option<PathBuf>,
+    /// Wakes the event loop when the picker's matcher has new results.
+    pub waker: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) nav: Vec<crate::go::Location>,
+    pub(crate) nav_index: usize,
     pub status: String,
     /// Shown when there is no status message, e.g. about missing keyboard support.
     pub notice: Option<String>,
@@ -290,7 +515,7 @@ pub struct App {
     pub(crate) waiting: usize,
     pub(crate) recently_closed: Vec<PathBuf>,
     /// Files of the open folder that `.gitignore` does not hide, for quick open.
-    pub files: Vec<PathBuf>,
+    pub files: Arc<Vec<PathBuf>>,
     watched: Vec<PathBuf>,
 }
 
@@ -313,9 +538,25 @@ impl App {
             next_group: 2,
             maximized: false,
             explorer: Explorer::new(None),
+            search: SearchView::default(),
             sidebar_visible: false,
+            side_view: SideView::Explorer,
             focus: Focus::Editor,
             quick_input: None,
+            picker: None,
+            find: FindWidget::default(),
+            line_preview: None,
+            pending_reveal: None,
+            pending_command: None,
+            palette: Vec::new(),
+            theme: editor_core::theme::Theme::default(),
+            config_dir: None,
+            recent_files: Vec::new(),
+            recent_commands: Vec::new(),
+            state_file: None,
+            waker: Arc::new(|| {}),
+            nav: Vec::new(),
+            nav_index: 0,
             status: String::new(),
             notice: None,
             quit: false,
@@ -326,7 +567,7 @@ impl App {
             clipboard: None,
             waiting: 0,
             recently_closed: Vec::new(),
-            files: Vec::new(),
+            files: Arc::new(Vec::new()),
             watched: Vec::new(),
         }
     }
@@ -344,7 +585,9 @@ impl App {
             result: Ok((buffer, None)),
         });
 
-        app.effects.clear();
+        // The load is done; the first parse still has to run.
+        app.effects
+            .retain(|e| matches!(e, Effect::Job(Job::Syntax { .. })));
 
         app
     }
@@ -389,10 +632,78 @@ impl App {
             }
             Msg::ClipboardText(text) => self.clipboard_text(text),
             Msg::Listed { dir, result } => self.explorer.listed(dir, result),
-            Msg::Scanned(files) => self.files = files,
+            Msg::Scanned(files) => self.files = Arc::new(files),
             Msg::FsDone { op, result } => self.fs_done(op, result),
             Msg::Changed(changes) => self.changed_on_disk(changes),
+            Msg::Found {
+                doc,
+                version,
+                query,
+                result,
+            } => self.found(doc, version, query, result),
+            Msg::Replaced {
+                doc,
+                version,
+                changes,
+                save,
+            } => self.replaced(doc, version, changes, save),
+            Msg::SearchFile { generation, file } => self.search.add(generation, file),
+            Msg::SearchDone { generation, result } => self.search.done(generation, result),
+            Msg::ReplacedFiles { count, errors } => {
+                self.status = match errors.first() {
+                    Some(e) => format!("Replaced {count} occurrences; failed: {e}"),
+                    None => format!("Replaced {count} occurrences in files that were not open"),
+                };
+
+                self.search.research();
+            }
+            Msg::RecentLoaded { key, files } => self.recent_loaded(key, files),
+            Msg::Symbols { doc, symbols } => self.symbols_listed(doc, symbols),
+            Msg::Themes(themes) => self.themes_listed(themes),
+            Msg::ThemeLoaded(Ok(theme)) => self.theme = theme,
+            Msg::ThemeLoaded(Err(e)) => self.status = e,
+            Msg::Syntax { doc, result } => {
+                if let Some(d) = self.docs.get_mut(&doc) {
+                    d.editor.apply_syntax(result);
+                }
+
+                // Go to Symbol waits for the first parse.
+                self.request_symbols();
+            }
+            Msg::Tick => {
+                if let Some(p) = &mut self.picker {
+                    p.tick(0);
+                }
+            }
         }
+
+        self.after_change();
+    }
+
+    /// Parses and highlights the active editor off the UI thread when its text changed or its
+    /// view moved past the highlighted lines. Also called after drawing, which scrolls.
+    ///
+    /// shortcut: only the active view asks; a split showing other lines of the same file gets
+    /// highlights when it becomes active. Request per visible view if that shows.
+    pub fn request_syntax(&mut self) {
+        if let Some(doc) = self.active_doc()
+            && let Some(request) = self.active_editor_mut().and_then(Editor::syntax_request)
+        {
+            self.job(Job::Syntax { doc, request });
+        }
+    }
+
+    /// Starts searches whose inputs changed, and selects a match waiting for its document.
+    pub(crate) fn after_change(&mut self) {
+        self.update_find();
+
+        self.request_syntax();
+
+        if self.side_view == SideView::Search {
+            self.update_search();
+        }
+
+        self.reveal_pending();
     }
 
     /// Finishes a paste with the system clipboard's text, or this app's own copy without it.
@@ -473,13 +784,37 @@ impl App {
             return self.quick_input.as_mut().and_then(|q| q.input.as_mut());
         }
 
+        if self.picker.is_some() {
+            return self.picker.as_mut().map(|p| &mut p.input);
+        }
+
+        if self.focus == Focus::Search && self.search_focused() {
+            return self.search.input_mut();
+        }
+
         let doc = self.active_doc()?;
 
         if self.focus != Focus::Editor || self.docs.get(&doc)?.loading {
             return None;
         }
 
-        self.active_editor_mut()
+        match self.find.field.filter(|_| self.find.visible) {
+            Some(Field::Find) => Some(&mut self.find.find),
+            Some(Field::Replace) => Some(&mut self.find.replace),
+            None => self.active_editor_mut(),
+        }
+    }
+
+    /// Whether keys go to a one-line input (where Enter must not type a line break).
+    pub(crate) fn input_focused(&self) -> bool {
+        self.quick_input.is_some()
+            || self.picker.is_some()
+            || self.focus == Focus::Search && self.search_focused()
+            || self.focus == Focus::Editor && self.find.visible && self.find.field.is_some()
+    }
+
+    pub(crate) fn search_focused(&self) -> bool {
+        self.focus == Focus::Search && self.sidebar_visible && self.side_view == SideView::Search
     }
 
     /// Context keys for `when` clauses, from the current state.
@@ -488,18 +823,35 @@ impl App {
 
         let quick = self.quick_input.as_ref();
 
-        let text_field = quick.is_some_and(|q| q.input.is_some());
+        let overlay = quick.is_some() || self.picker.is_some();
 
         let editor = self.active_editor();
 
-        let editor_focus = quick.is_none() && self.focus == Focus::Editor && editor.is_some();
+        let in_editor = !overlay && self.focus == Focus::Editor && editor.is_some();
 
-        for key in ["editorFocus", "editorTextFocus"] {
-            ctx.set(key, editor_focus);
-        }
+        let find_field = self.find.field.filter(|_| self.find.visible && in_editor);
+
+        let text_focus = in_editor && find_field.is_none();
+
+        ctx.set("editorTextFocus", text_focus);
+
+        // The find widget is part of the editor, so the editor keeps `editorFocus`.
+        ctx.set("editorFocus", in_editor);
+
+        ctx.set("editorIsOpen", editor.is_some());
+
+        let search_input = !overlay
+            && self.search_focused()
+            && self.search.field != crate::search_view::Field::Results;
+
+        let input = text_focus
+            || find_field.is_some()
+            || quick.is_some_and(|q| q.input.is_some())
+            || self.picker.is_some()
+            || search_input;
 
         for key in ["textInputFocus", "inputFocus"] {
-            ctx.set(key, editor_focus || text_field);
+            ctx.set(key, input);
         }
 
         if let Some(q) = quick {
@@ -515,6 +867,18 @@ impl App {
             );
         }
 
+        if let Some(p) = &self.picker {
+            for key in ["inQuickInput", "inQuickOpen"] {
+                ctx.set(key, true);
+            }
+
+            ctx.set("quickInputType", "quickPick");
+
+            ctx.set("inFilesPicker", p.mode == crate::picker::Mode::Files);
+
+            ctx.set("inCommandsPicker", p.mode == crate::picker::Mode::Commands);
+        }
+
         if let Some(editor) = editor {
             let selection = editor.selection();
 
@@ -528,7 +892,17 @@ impl App {
             ctx.set("editorReadonly", editor.buffer().read_only());
 
             ctx.set("editorLangId", editor.language().id);
+
+            ctx.set("findWidgetVisible", self.find.visible);
+
+            ctx.set("findInputFocussed", find_field == Some(Field::Find));
+
+            ctx.set("replaceInputFocussed", find_field == Some(Field::Replace));
         }
+
+        ctx.set("canNavigateBack", self.can_navigate(true));
+
+        ctx.set("canNavigateForward", self.can_navigate(false));
 
         let group = self.active_group();
 
@@ -548,33 +922,39 @@ impl App {
 
         ctx.set("editorPartMaximizedEditorGroup", self.maximized);
 
-        for key in [
-            "sideBarVisible",
-            "explorerViewletVisible",
-            "viewContainer.workbench.view.explorer.enabled",
-        ] {
-            ctx.set(key, self.sidebar_visible || key.starts_with("view"));
-        }
+        let explorer_shown = self.sidebar_visible && self.side_view == SideView::Explorer;
+
+        ctx.set("sideBarVisible", self.sidebar_visible);
+
+        ctx.set("explorerViewletVisible", explorer_shown);
+
+        ctx.set("viewContainer.workbench.view.explorer.enabled", true);
 
         ctx.set(
             "foldersViewVisible",
-            self.sidebar_visible && self.explorer.root.is_some(),
+            explorer_shown && self.explorer.root.is_some(),
         );
 
         ctx.set("openFolderWorkspaceSupport", true);
 
-        let list_focus = quick.is_none() && self.focus == Focus::Explorer;
+        let explorer_focus = !overlay && self.focus == Focus::Explorer && explorer_shown;
 
-        for key in [
-            "sideBarFocus",
-            "explorerViewletFocus",
-            "filesExplorerFocus",
-            "listFocus",
-        ] {
-            ctx.set(key, list_focus);
+        for key in ["explorerViewletFocus", "filesExplorerFocus"] {
+            ctx.set(key, explorer_focus);
         }
 
-        if list_focus && let Some(row) = self.explorer.selected() {
+        ctx.set(
+            "sideBarFocus",
+            !overlay && self.focus != Focus::Editor && self.sidebar_visible,
+        );
+
+        let results_focus = !overlay
+            && self.search_focused()
+            && self.search.field == crate::search_view::Field::Results;
+
+        ctx.set("listFocus", explorer_focus || results_focus);
+
+        if explorer_focus && let Some(row) = self.explorer.selected() {
             ctx.set("explorerResourceIsFolder", row.is_dir);
 
             ctx.set("explorerResourceMoveableToTrash", true);
@@ -586,6 +966,41 @@ impl App {
             ctx.set("treeElementHasChild", row.is_dir && row.expanded);
 
             ctx.set("treeElementHasParent", row.depth > 0);
+        }
+
+        let search_shown = self.sidebar_visible && self.side_view == SideView::Search;
+
+        ctx.set("searchViewletVisible", search_shown);
+
+        ctx.set("searchViewletFocus", !overlay && self.search_focused());
+
+        ctx.set("inputBoxFocus", search_input);
+
+        ctx.set(
+            "searchInputBoxFocus",
+            search_input && self.search.field == crate::search_view::Field::Query,
+        );
+
+        ctx.set("replaceActive", self.search.replace_visible);
+
+        ctx.set("hasSearchResult", !self.search.results.is_empty());
+
+        if results_focus {
+            let row = self.search.selected();
+
+            let is_match = matches!(row, Some(crate::search_view::Row::Match(..)));
+
+            let is_file = matches!(row, Some(crate::search_view::Row::File(_)));
+
+            ctx.set("matchFocus", is_match);
+
+            ctx.set("fileMatchFocus", is_file);
+
+            ctx.set("fileMatchOrMatchFocus", is_match || is_file);
+
+            ctx.set("isEditableItem", true);
+
+            ctx.set("firstMatchFocus", self.search.cursor == 1);
         }
 
         ctx
@@ -707,15 +1122,46 @@ impl Dispatcher {
             Resolution::NoMatch => {
                 self.pending.clear();
 
-                if let Some(text) = press.text {
+                // One-line inputs take no line breaks.
+                let line_break = |t: &String| t.contains(['\n', '\r']);
+
+                if let Some(text) = press
+                    .text
+                    .filter(|t| !(app.input_focused() && line_break(t)))
+                {
                     self.run(app, "type", Some(&json!({ "text": text })));
                 }
             }
         }
     }
 
+    /// Command palette entries: commands with a title that are implemented, with a key.
+    fn palette(&self) -> Vec<Entry> {
+        crate::titles::TITLES
+            .iter()
+            .filter(|(id, _)| self.registry.contains(id))
+            .map(|&(id, title)| {
+                let keys = self
+                    .keymap
+                    .bindings()
+                    .iter()
+                    .rev()
+                    .find(|b| b.command == id)
+                    .and_then(|b| b.keys.as_ref())
+                    .map(|k| chord_label(k))
+                    .unwrap_or_default();
+
+                Entry::command(id, title, keys)
+            })
+            .collect()
+    }
+
     /// Runs a command by ID, as a key or the command palette would.
     pub fn run(&self, app: &mut App, id: &str, args: Option<&serde_json::Value>) {
+        if app.palette.is_empty() {
+            app.palette = self.palette();
+        }
+
         if id != "type" && app.status.ends_with("Waiting for next key of chord...") {
             app.status.clear();
         }
@@ -728,6 +1174,8 @@ impl Dispatcher {
 
         app.keep_edited_preview();
 
+        app.picker_changed();
+
         let doc = app.active_doc();
 
         let search = match app.quick_input.as_mut() {
@@ -739,6 +1187,17 @@ impl Dispatcher {
             app.waiting += 1;
 
             app.job(Job::Search { doc, request });
+        }
+
+        if !id.starts_with("workbench.action.navigate") {
+            app.record_location(false);
+        }
+
+        app.after_change();
+
+        // A command chosen in the palette runs once the palette has closed.
+        if let Some(next) = app.pending_command.take() {
+            self.run(app, next, None);
         }
     }
 }
@@ -817,7 +1276,8 @@ mod tests {
             result: Ok((Buffer::from_text(contents), None)),
         });
 
-        app.effects.clear();
+        app.effects
+            .retain(|e| matches!(e, Effect::Job(Job::Syntax { .. })));
 
         doc
     }
@@ -833,7 +1293,21 @@ mod tests {
 
             for effect in effects {
                 match effect {
-                    Effect::Job(job) => app.handle(job.run()),
+                    Effect::Job(job) => {
+                        let streamed = std::sync::Mutex::new(Vec::new());
+
+                        let last = job.run(&|m| {
+                            if let Ok(mut v) = streamed.lock() {
+                                v.push(m);
+                            }
+                        });
+
+                        for m in streamed.into_inner().unwrap_or_default() {
+                            app.handle(m);
+                        }
+
+                        app.handle(last);
+                    }
                     Effect::Copy(text) => *clipboard = Some(text),
                     Effect::ReadClipboard => app.handle(Msg::ClipboardText(clipboard.clone())),
                     Effect::Watch(_) => {}
@@ -1564,10 +2038,8 @@ mod tests {
         let d = Dispatcher::with_defaults();
 
         let later = [
-            // Pickers and navigation history: Phase 5.
+            // The open editors picker and edit locations are not done yet.
             "workbench.action.showAllEditors",
-            "workbench.action.navigateBack",
-            "workbench.action.navigateForward",
             "workbench.action.navigateToLastEditLocation",
             // Two sides of one editor in a single group.
             "workbench.action.splitEditorInGroup",
@@ -1606,5 +2078,434 @@ mod tests {
             .collect();
 
         assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    /// Waits for the picker's matcher to take in every file and finish matching.
+    fn wait_picker(app: &mut App) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+
+        while std::time::Instant::now() < deadline {
+            let Some(p) = &mut app.picker else {
+                return;
+            };
+
+            if !p.busy() {
+                return;
+            }
+
+            p.tick(10);
+
+            // The injecting thread may not have started yet; tick returns at once until it has.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        panic!("picker still busy");
+    }
+
+    fn picker_labels(app: &mut App) -> Vec<(String, Option<&'static str>)> {
+        let p = app.picker.as_mut().unwrap();
+
+        let len = p.len();
+
+        p.rows(0, len)
+            .into_iter()
+            .map(|r| (r.entry.label, r.tag))
+            .collect()
+    }
+
+    fn cursor(app: &App) -> (usize, usize) {
+        app.active_editor().unwrap().cursor_position()
+    }
+
+    #[test]
+    fn quick_open_finds_files_and_lists_recent_ones_first() {
+        let dir = temp_dir("quick-open");
+
+        fs::create_dir_all(dir.join("src")).unwrap();
+
+        fs::write(dir.join("src/lib.rs"), "lib\n").unwrap();
+
+        fs::write(dir.join("src/main.rs"), "main\n").unwrap();
+
+        fs::write(dir.join("readme.md"), "readme\n").unwrap();
+
+        let mut app = App::new();
+
+        let mut d = Dispatcher::with_defaults();
+
+        app.open_folder(dir.clone());
+
+        settle(&mut app, &mut None);
+
+        d.run(&mut app, "workbench.action.quickOpen", None);
+
+        type_str(&mut d, &mut app, "lib");
+
+        wait_picker(&mut app);
+
+        assert_eq!(picker_labels(&mut app), [("lib.rs".to_string(), None)]);
+
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        assert!(app.picker.is_none());
+
+        assert_eq!(tab_names(&app), ["lib.rs"]);
+
+        assert_eq!(text(&app), "lib\n");
+
+        // Reopened empty, the file just opened comes first.
+        d.run(&mut app, "workbench.action.quickOpen", None);
+
+        wait_picker(&mut app);
+
+        let labels = picker_labels(&mut app);
+
+        // Like VS Code, an empty query lists only recently opened files.
+        assert_eq!(labels, [("lib.rs".to_string(), Some("recently opened"))]);
+
+        press(&mut d, &mut app, &[plain(KeyCode::Esc)]);
+
+        assert!(app.picker.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_palette_runs_commands_and_remembers_them() {
+        let mut app = loaded_app("abc");
+
+        let mut d = Dispatcher::with_defaults();
+
+        d.run(&mut app, "workbench.action.showCommands", None);
+
+        assert_eq!(app.picker.as_ref().map(|p| p.text()), Some(">".into()));
+
+        type_str(&mut d, &mut app, "transform to upper");
+
+        wait_picker(&mut app);
+
+        assert_eq!(
+            picker_labels(&mut app)[0].0,
+            "Transform to Uppercase",
+            "{:?}",
+            picker_labels(&mut app)
+        );
+
+        d.run(&mut app, "editor.action.selectAll", None);
+
+        assert!(
+            app.picker.is_some(),
+            "Ctrl+A in the palette selects its text"
+        );
+
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(text(&app), "ABC");
+
+        d.run(&mut app, "workbench.action.showCommands", None);
+
+        assert_eq!(
+            picker_labels(&mut app)[0],
+            ("Transform to Uppercase".to_string(), Some("recently used"))
+        );
+    }
+
+    #[test]
+    fn go_to_line_previews_and_escape_restores() {
+        let mut app = loaded_app("one\ntwo\nthree\nfour\n");
+
+        let mut d = Dispatcher::with_defaults();
+
+        d.run(&mut app, "workbench.action.gotoLine", None);
+
+        type_str(&mut d, &mut app, "3");
+
+        assert_eq!(cursor(&app), (2, 0), "the line is previewed while typing");
+
+        press(&mut d, &mut app, &[plain(KeyCode::Esc)]);
+
+        assert_eq!(cursor(&app), (0, 0));
+
+        d.run(&mut app, "workbench.action.gotoLine", None);
+
+        type_str(&mut d, &mut app, "2:3");
+
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        assert!(app.picker.is_none());
+
+        assert_eq!(cursor(&app), (1, 2));
+
+        // Back returns to where Go to Line started; forward goes there again.
+        d.run(&mut app, "workbench.action.navigateBack", None);
+
+        assert_eq!(cursor(&app), (0, 0));
+
+        d.run(&mut app, "workbench.action.navigateForward", None);
+
+        assert_eq!(cursor(&app), (1, 2));
+    }
+
+    #[test]
+    fn find_steps_through_matches_and_replaces_all() {
+        let mut app = loaded_app("foo bar foo baz foo");
+
+        let mut d = Dispatcher::with_defaults();
+
+        d.run(&mut app, "actions.find", None);
+
+        settle(&mut app, &mut None);
+
+        assert!(app.find.visible);
+
+        assert_eq!(
+            app.find.query().text,
+            "foo",
+            "seeded from the word at the cursor"
+        );
+
+        let doc = app.active_doc().unwrap();
+
+        let version = app.active_editor().unwrap().version();
+
+        assert_eq!(app.find.matches_for(doc, version).map(<[_]>::len), Some(3));
+
+        let selected = |app: &App| {
+            let r = app.active_editor().unwrap().selection().primary();
+
+            (r.start(), r.end())
+        };
+
+        assert_eq!(selected(&app), (0, 3));
+
+        assert_eq!(app.find.count_label(doc, version, (0, 3)), "1 of 3");
+
+        // Enter in the find input goes to the next match, and wraps.
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        assert_eq!(selected(&app), (8, 11));
+
+        press(
+            &mut d,
+            &mut app,
+            &[plain(KeyCode::Enter), plain(KeyCode::Enter)],
+        );
+
+        assert_eq!(selected(&app), (0, 3));
+
+        app.find.replace = crate::find::input("X");
+
+        d.run(&mut app, "editor.action.replaceAll", None);
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(text(&app), "X bar X baz X");
+
+        press(&mut d, &mut app, &[plain(KeyCode::Esc)]);
+
+        assert!(!app.find.visible);
+
+        // One undo step, once the editor has focus again.
+        d.run(&mut app, "undo", None);
+
+        assert_eq!(text(&app), "foo bar foo baz foo");
+    }
+
+    #[test]
+    fn search_across_files_opens_results_and_replaces() {
+        let dir = temp_dir("search");
+
+        fs::write(dir.join("a.txt"), "hello world\nhello\n").unwrap();
+
+        fs::write(dir.join("b.txt"), "nothing\n").unwrap();
+
+        fs::write(dir.join("c.txt"), "say hello\n").unwrap();
+
+        let mut app = App::new();
+
+        let mut d = Dispatcher::with_defaults();
+
+        app.open_folder(dir.clone());
+
+        settle(&mut app, &mut None);
+
+        d.run(&mut app, "workbench.action.findInFiles", None);
+
+        assert!(app.search_focused());
+
+        type_str(&mut d, &mut app, "hello");
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(app.search.match_count(), 3);
+
+        assert_eq!(app.search.results.len(), 2);
+
+        assert_eq!(app.search.summary(), "3 results in 2 files");
+
+        // F4 opens the first match, selected.
+        d.run(&mut app, "search.action.focusNextSearchResult", None);
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(tab_names(&app), ["a.txt"]);
+
+        let r = app.active_editor().unwrap().selection().primary();
+
+        assert_eq!((r.start(), r.end()), (0, 5));
+
+        // Replace every result: a.txt is open, so it is replaced in the editor and saved;
+        // c.txt is replaced on disk.
+        app.search.replace_visible = true;
+
+        app.search.replace = crate::find::input("bye");
+
+        d.run(&mut app, "search.action.replaceAll", None);
+
+        assert!(app.quick_input.is_some());
+
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(text(&app), "bye world\nbye\n");
+
+        assert_eq!(
+            fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "bye world\nbye\n"
+        );
+
+        assert_eq!(fs::read_to_string(dir.join("c.txt")).unwrap(), "say bye\n");
+
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "nothing\n");
+
+        assert_eq!(
+            app.search.match_count(),
+            0,
+            "searched again after replacing"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn go_to_symbol_lists_the_files_definitions() {
+        let mut app = App::new();
+
+        let mut d = Dispatcher::with_defaults();
+
+        open(
+            &mut app,
+            "x.rs",
+            "struct P;\n\nfn main() {}\n\nfn helper() {}\n",
+            false,
+        );
+
+        // Before the first parse lands, the picker waits for it.
+        d.run(&mut app, "workbench.action.gotoSymbol", None);
+
+        assert_eq!(
+            app.picker.as_ref().and_then(Picker::message).as_deref(),
+            Some("Loading symbols…")
+        );
+
+        settle(&mut app, &mut None);
+
+        assert_eq!(
+            picker_labels(&mut app)
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect::<Vec<_>>(),
+            ["P", "main", "helper"]
+        );
+
+        type_str(&mut d, &mut app, "help");
+
+        press(&mut d, &mut app, &[plain(KeyCode::Enter)]);
+
+        assert_eq!(cursor(&app), (4, 3), "on the name, as VS Code reveals it");
+    }
+
+    #[test]
+    fn theme_picker_switches_to_light() {
+        let mut app = loaded_app("x");
+
+        let mut d = Dispatcher::with_defaults();
+
+        assert_eq!(app.theme.name, "Dark+");
+
+        d.run(&mut app, "workbench.action.selectTheme", None);
+
+        let q = app.quick_input.as_ref().unwrap();
+
+        assert_eq!(q.items, ["Dark+", "Light+"]);
+
+        assert_eq!(q.selected, 0, "the current theme is selected");
+
+        press(
+            &mut d,
+            &mut app,
+            &[plain(KeyCode::Down), plain(KeyCode::Enter)],
+        );
+
+        assert_eq!(app.theme.name, "Light+");
+
+        assert!(!app.theme.dark);
+    }
+
+    #[test]
+    fn user_themes_load_from_the_config_folder() {
+        let dir = temp_dir("themes");
+
+        fs::create_dir_all(dir.join("themes")).unwrap();
+
+        fs::write(
+            dir.join("themes/mine.json"),
+            r##"{ "name": "Mine", "include": "./base.json", "colors": { "editor.background": "#102030" } }"##,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("themes/base.json"),
+            r##"{ "tokenColors": [ { "scope": "keyword", "settings": { "foreground": "#ff0000" } } ] }"##,
+        )
+        .unwrap();
+
+        let mut app = loaded_app("x");
+
+        app.config_dir = Some(dir.clone());
+
+        let mut d = Dispatcher::with_defaults();
+
+        d.run(&mut app, "workbench.action.selectTheme", None);
+
+        settle(&mut app, &mut None);
+
+        let items = app.quick_input.as_ref().unwrap().items.clone();
+
+        // base.json has no name, so it shows by file name.
+        assert_eq!(items, ["Dark+", "Light+", "base", "Mine"]);
+
+        press(
+            &mut d,
+            &mut app,
+            &[
+                plain(KeyCode::Down),
+                plain(KeyCode::Down),
+                plain(KeyCode::Down),
+                plain(KeyCode::Enter),
+            ],
+        );
+
+        assert_eq!(app.theme.name, "Mine");
+
+        assert_eq!(
+            app.theme.token("keyword"),
+            Some(editor_core::theme::Rgb(0xff, 0, 0))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

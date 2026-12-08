@@ -8,5 +8,9 @@
   { "command": "-workbench.action.splitEditorDown" },
   { "command": "-workbench.action.splitEditorLeft" },
   { "command": "-workbench.action.splitEditorRight" },
-  { "command": "-workbench.action.splitEditorUp" }
+  { "command": "-workbench.action.splitEditorUp" },
+
+  // In VS Code, Tab moves between a widget's inputs natively; here it is a command.
+  { "key": "tab", "command": "tvscode.focusNextInput", "when": "findInputFocussed || replaceInputFocussed || searchViewletFocus" },
+  { "key": "shift+tab", "command": "tvscode.focusPreviousInput", "when": "findInputFocussed || replaceInputFocussed || searchViewletFocus" }
 ]
