@@ -143,3 +143,7 @@ Settings, keybindings, themes, sessions and hot exit are described in [docs/conf
 ## Roadmap
 
 Development is split into phases, each ending in something usable and measurable. See [PHASES.md](PHASES.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).
