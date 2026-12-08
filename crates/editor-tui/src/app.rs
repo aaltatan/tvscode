@@ -130,6 +130,22 @@ pub enum Msg {
         doc: DocId,
         result: io::Result<Buffer>,
     },
+    /// A language server said something, or exited.
+    Lsp {
+        server: crate::lsp::ServerId,
+        generation: u64,
+        event: crate::lsp::Event,
+    },
+    /// Lines of files that are not open, for the References view.
+    LinesRead {
+        generation: u64,
+        lines: Vec<(PathBuf, u32, String)>,
+    },
+    /// A workspace edit changed files that are not open.
+    EditedFiles {
+        count: usize,
+        errors: Vec<String>,
+    },
     /// The picker's matcher has new results.
     Tick,
 }
@@ -234,6 +250,17 @@ pub enum Job {
         value: String,
     },
     LoadTheme(PathBuf),
+    /// A language server process; runs until it exits.
+    Server(crate::lsp::Launch),
+    ReadLines {
+        generation: u64,
+        wanted: Vec<(PathBuf, Vec<u32>)>,
+    },
+    /// Text edits from a server for files that are not open.
+    EditFiles {
+        files: Vec<(PathBuf, Vec<serde_json::Value>)>,
+        encoding: editor_core::lsp::Encoding,
+    },
     SaveRecent {
         file: PathBuf,
         key: String,
@@ -360,6 +387,12 @@ impl Job {
             },
             Job::ListThemes(dir) => Msg::Themes(state::list_themes(&dir)),
             Job::LoadTheme(path) => Msg::ThemeLoaded(state::load_theme(&path)),
+            Job::Server(launch) => launch.run(partial),
+            Job::ReadLines { generation, wanted } => Msg::LinesRead {
+                generation,
+                lines: crate::locations::read_lines(wanted),
+            },
+            Job::EditFiles { files, encoding } => edit_files(files, encoding),
             Job::LoadSettings { path, config_dir } => {
                 config::load_settings_msg(&path, config_dir.as_deref())
             }
@@ -456,6 +489,36 @@ impl FsOp {
     }
 }
 
+/// Applies a server's text edits to files that are not open, saving each.
+fn edit_files(
+    files: Vec<(PathBuf, Vec<serde_json::Value>)>,
+    encoding: editor_core::lsp::Encoding,
+) -> Msg {
+    let mut count = 0;
+
+    let mut errors = Vec::new();
+
+    for (path, edits) in files {
+        let result = Buffer::load(&path).and_then(|mut buffer| {
+            let changes = edits
+                .iter()
+                .filter_map(|e| editor_core::lsp::text_edit(buffer.text(), e, encoding))
+                .collect();
+
+            buffer.apply(&editor_core::ChangeSet::new(changes));
+
+            buffer.save(&path)
+        });
+
+        match result {
+            Ok(()) => count += 1,
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+        }
+    }
+
+    Msg::EditedFiles { count, errors }
+}
+
 /// An open text document: one buffer, shown by one or more tabs.
 pub struct Doc {
     pub editor: Editor,
@@ -518,6 +581,8 @@ pub enum Focus {
     Editor,
     Explorer,
     Search,
+    /// The Problems or References view.
+    List,
 }
 
 /// Which view the side bar shows.
@@ -525,6 +590,8 @@ pub enum Focus {
 pub enum SideView {
     Explorer,
     Search,
+    Problems,
+    References,
 }
 
 pub struct App {
@@ -539,6 +606,17 @@ pub struct App {
     pub maximized: bool,
     pub explorer: Explorer,
     pub search: SearchView,
+    /// Language servers, and what their features show.
+    pub lsp: crate::lsp::Lsp,
+    pub assist: crate::assist::Assist,
+    pub references: crate::locations::References,
+    pub problems: crate::locations::ListView,
+    /// A server position to put the cursor at once its document has loaded.
+    pub(crate) pending_position: Option<(
+        DocId,
+        editor_core::lsp::Position,
+        editor_core::lsp::Encoding,
+    )>,
     pub sidebar_visible: bool,
     pub side_view: SideView,
     pub focus: Focus,
@@ -621,6 +699,11 @@ impl App {
             maximized: false,
             explorer: Explorer::new(None),
             search: SearchView::default(),
+            lsp: Default::default(),
+            assist: Default::default(),
+            references: Default::default(),
+            problems: Default::default(),
+            pending_position: None,
             sidebar_visible: false,
             side_view: SideView::Explorer,
             focus: Focus::Editor,
@@ -772,6 +855,17 @@ impl App {
             Msg::SettingWritten(Ok(())) => {}
             Msg::SessionSaved(result) => self.session_saved(result),
             Msg::BackupLoaded { doc, result } => self.backup_loaded(doc, result),
+            Msg::Lsp {
+                server,
+                generation,
+                event,
+            } => self.lsp_event(server, generation, event),
+            Msg::LinesRead { generation, lines } => self.lines_read(generation, lines),
+            Msg::EditedFiles { count, errors } => {
+                if let Some(e) = errors.first() {
+                    self.status = format!("Changed {count} files; failed: {e}");
+                }
+            }
             Msg::Tick => {
                 if let Some(p) = &mut self.picker {
                     p.tick(0);
@@ -800,6 +894,12 @@ impl App {
         self.update_find();
 
         self.configure_docs();
+
+        self.lsp_update();
+
+        self.reveal_position();
+
+        self.request_workspace_symbols();
 
         self.auto_save_check();
 
@@ -1058,7 +1158,11 @@ impl App {
             && self.search_focused()
             && self.search.field == crate::search_view::Field::Results;
 
-        ctx.set("listFocus", explorer_focus || results_focus);
+        let list_focus = !overlay && self.list_focused();
+
+        ctx.set("listFocus", explorer_focus || results_focus || list_focus);
+
+        self.assist_context(&mut ctx, text_focus, list_focus);
 
         if explorer_focus && let Some(row) = self.explorer.selected() {
             ctx.set("explorerResourceIsFolder", row.is_dir);
@@ -1311,6 +1415,8 @@ impl Dispatcher {
 
         app.picker_changed();
 
+        app.assist_after(id);
+
         let doc = app.active_doc();
 
         let search = match app.quick_input.as_mut() {
@@ -1491,7 +1597,7 @@ mod tests {
                 { "key": "ctrl+s", "command": "workbench.action.files.save" },
                 { "key": "left", "command": "cursorLeft", "when": "textInputFocus" },
                 { "key": "backspace", "command": "deleteLeft", "when": "textInputFocus && !editorReadonly" },
-                { "key": "ctrl+k ctrl+x", "command": "editor.action.formatDocument" },
+                { "key": "ctrl+k ctrl+x", "command": "editor.action.notYetImplemented" },
                 { "key": "ctrl+k ctrl+l", "command": "type", "args": { "text": "λ" } },
                 { "key": "tab", "command": "tab" },
             ]"#,

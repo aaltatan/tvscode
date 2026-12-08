@@ -89,6 +89,8 @@ impl App {
     /// Quits once the session is saved. `keep_unsaved` (hot exit) also backs up unsaved
     /// documents; otherwise their changes are dropped.
     pub(crate) fn finish_quit(&mut self, keep_unsaved: bool) {
+        self.lsp_shutdown();
+
         let Some(file) = self.sessions_file() else {
             self.quit = true;
 

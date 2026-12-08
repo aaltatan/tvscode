@@ -19,6 +19,12 @@ pub enum Pick {
     Command(&'static str),
     /// One-based line, and optional one-based column.
     Line(usize, Option<usize>),
+    /// A language server's position in a file.
+    Position(
+        PathBuf,
+        editor_core::lsp::Position,
+        editor_core::lsp::Encoding,
+    ),
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +78,8 @@ pub enum Mode {
     Commands,
     Line,
     Symbols,
+    /// `#`: symbols across the workspace, from a language server.
+    WorkspaceSymbols,
 }
 
 impl Mode {
@@ -80,6 +88,7 @@ impl Mode {
             Some('>') => Mode::Commands,
             Some(':') => Mode::Line,
             Some('@') => Mode::Symbols,
+            Some('#') => Mode::WorkspaceSymbols,
             _ => Mode::Files,
         }
     }
@@ -124,6 +133,8 @@ pub struct Picker {
     /// The file's symbols for `@`, once loaded; `symbols_requested` while a job lists them.
     symbols: Option<Vec<Entry>>,
     pub symbols_requested: bool,
+    /// Workspace symbols for `#`, for the query they answer.
+    workspace: Option<Vec<Entry>>,
 }
 
 impl Picker {
@@ -173,6 +184,7 @@ impl Picker {
             top: 0,
             symbols: None,
             symbols_requested: false,
+            workspace: None,
         };
 
         picker.refresh();
@@ -262,6 +274,11 @@ impl Picker {
             }
             Mode::Symbols => {
                 let symbols = self.symbols.clone().unwrap_or_default();
+
+                self.fixed = self.filter(symbols, query, "symbols");
+            }
+            Mode::WorkspaceSymbols => {
+                let symbols = self.workspace.clone().unwrap_or_default();
 
                 self.fixed = self.filter(symbols, query, "symbols");
             }
@@ -405,6 +422,35 @@ impl Picker {
         self.refresh();
     }
 
+    /// The `#` query a server should answer.
+    pub fn workspace_query(&self) -> Option<String> {
+        (self.mode == Mode::WorkspaceSymbols).then(|| self.query[1..].trim().to_string())
+    }
+
+    /// A server answered the `#` query: name, detail and where each symbol is.
+    pub fn set_workspace_symbols(&mut self, symbols: Vec<(String, String, Pick)>) {
+        let entries = symbols
+            .into_iter()
+            .map(|(name, detail, pick)| Entry {
+                haystack: name.clone(),
+                label: name,
+                detail,
+                keys: String::new(),
+                pick,
+            })
+            .collect();
+
+        self.workspace = Some(entries);
+
+        let selected = self.selected;
+
+        self.query.clear();
+
+        self.refresh();
+
+        self.selected = selected.min(self.len().saturating_sub(1));
+    }
+
     pub fn wants_symbols(&self) -> bool {
         self.mode == Mode::Symbols && self.symbols.is_none() && !self.symbols_requested
     }
@@ -467,6 +513,11 @@ impl Picker {
                 Some("No matching results".into())
             }
             Mode::Commands if self.is_empty() => Some("No matching commands".into()),
+            Mode::WorkspaceSymbols => match &self.workspace {
+                None => Some("Searching symbols…".into()),
+                Some(_) if self.is_empty() => Some("No matching workspace symbols".into()),
+                Some(_) => None,
+            },
             _ => None,
         }
     }

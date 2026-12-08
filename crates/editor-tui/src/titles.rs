@@ -23,6 +23,48 @@ pub const TITLES: &[(&str, &str)] = &[
     ("workbench.action.selectTheme", "Preferences: Color Theme"),
     ("editor.action.toggleWordWrap", "View: Toggle Word Wrap"),
     ("editor.action.jumpToBracket", "Go to Bracket"),
+    // Language features.
+    ("editor.action.triggerSuggest", "Trigger Suggest"),
+    (
+        "editor.action.triggerParameterHints",
+        "Trigger Parameter Hints",
+    ),
+    ("editor.action.showHover", "Show or Focus Hover"),
+    (
+        "editor.action.marker.next",
+        "Go to Next Problem (Error, Warning, Info)",
+    ),
+    (
+        "editor.action.marker.prev",
+        "Go to Previous Problem (Error, Warning, Info)",
+    ),
+    (
+        "editor.action.marker.nextInFiles",
+        "Go to Next Problem in Files (Error, Warning, Info)",
+    ),
+    (
+        "editor.action.marker.prevInFiles",
+        "Go to Previous Problem in Files (Error, Warning, Info)",
+    ),
+    ("editor.action.revealDefinition", "Go to Definition"),
+    ("editor.action.revealDeclaration", "Go to Declaration"),
+    ("editor.action.goToTypeDefinition", "Go to Type Definition"),
+    ("editor.action.goToImplementation", "Go to Implementations"),
+    ("editor.action.goToReferences", "Go to References"),
+    (
+        "references-view.findReferences",
+        "References: Find All References",
+    ),
+    ("editor.action.rename", "Rename Symbol"),
+    ("editor.action.quickFix", "Quick Fix..."),
+    ("editor.action.autoFix", "Auto Fix..."),
+    ("editor.action.formatDocument", "Format Document"),
+    ("editor.action.formatSelection", "Format Selection"),
+    (
+        "workbench.action.showAllSymbols",
+        "Go to Symbol in Workspace...",
+    ),
+    ("workbench.actions.view.problems", "View: Toggle Problems"),
     ("workbench.action.navigateBack", "Go Back"),
     ("workbench.action.navigateForward", "Go Forward"),
     // Find and search.

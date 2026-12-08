@@ -30,6 +30,10 @@ pub enum Accept {
     ReplaceInFiles,
     /// A colour theme: the built-in's name, or a theme file, by item.
     Theme(Vec<ThemeChoice>),
+    /// The new name for the symbol at a position.
+    RenameSymbol(DocId, usize),
+    /// A code action, by item.
+    CodeAction,
 }
 
 /// A colour theme the theme picker offers.

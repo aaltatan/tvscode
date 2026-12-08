@@ -146,6 +146,8 @@ impl App {
 
         self.settings = settings;
 
+        self.lsp.recheck();
+
         for d in self.docs.values_mut() {
             d.configured = None;
         }

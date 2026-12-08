@@ -4,7 +4,7 @@ Work through one phase at a time, in order. A phase is finished only when every 
 
 Tick the checkboxes as tasks are completed so progress survives between sessions.
 
-**Current phase: 7**
+**Current phase: 8**
 
 ---
 
@@ -178,12 +178,12 @@ Tick the checkboxes as tasks are completed so progress survives between sessions
 
 **Goal:** language intelligence without extensions. Decide whether to do this after Phase 7.
 
-- [ ] LSP client over stdio on a background thread, server lifecycle management
-- [ ] Per-language server configuration in settings
-- [ ] Incremental document sync
-- [ ] Diagnostics: underlines, gutter marks, problems list, next and previous problem (`F8`)
-- [ ] Completion with snippet support, signature help, hover
-- [ ] Go to definition (`F12`), references, rename (`F2`), code actions (`Ctrl+.`), format document
-- [ ] Workspace symbols (`Ctrl+T`)
+- [x] LSP client over stdio on a background thread, server lifecycle management
+- [x] Per-language server configuration in settings
+- [x] Incremental document sync
+- [x] Diagnostics: underlines, gutter marks, problems list, next and previous problem (`F8`)
+- [x] Completion with snippet support, signature help, hover
+- [x] Go to definition (`F12`), references, rename (`F2`), code actions (`Ctrl+.`), format document
+- [x] Workspace symbols (`Ctrl+T`)
 
 **Done when:** a slow or crashed language server has no measurable effect on typing latency.

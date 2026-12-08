@@ -12,5 +12,13 @@
 
   // In VS Code, Tab moves between a widget's inputs natively; here it is a command.
   { "key": "tab", "command": "tvscode.focusNextInput", "when": "findInputFocussed || replaceInputFocussed || searchViewletFocus" },
-  { "key": "shift+tab", "command": "tvscode.focusPreviousInput", "when": "findInputFocussed || replaceInputFocussed || searchViewletFocus" }
+  { "key": "shift+tab", "command": "tvscode.focusPreviousInput", "when": "findInputFocussed || replaceInputFocussed || searchViewletFocus" },
+
+  // VS Code's hover closes with Escape inside the widget; here that is a command.
+  { "key": "escape", "command": "tvscode.hideHover", "when": "editorHoverVisible" },
+
+  // From VS Code's built-in references view, which is an extension there.
+  { "key": "f4", "command": "references-view.next", "when": "reference-list.hasResult && references-view.canNavigate" },
+  { "key": "shift+f4", "command": "references-view.prev", "when": "reference-list.hasResult && references-view.canNavigate" },
+  { "key": "shift+alt+f12", "command": "references-view.findReferences", "when": "editorHasReferenceProvider" }
 ]

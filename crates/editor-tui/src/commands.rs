@@ -3,7 +3,7 @@
 use editor_core::Registry;
 use editor_core::command::register_editor_commands;
 
-use crate::app::{App, Effect, Focus};
+use crate::app::{App, Effect, Focus, SideView};
 use crate::find::Field;
 use crate::layout::Direction;
 use crate::search_view::{self, Row};
@@ -271,6 +271,10 @@ const WORKBENCH: &[(&str, Handler)] = &[
     ("list.select", |app| {
         explorer(app, |a| a.explorer_open(true, true));
 
+        if app.list_focused() {
+            app.open_list_row(true);
+        }
+
         results(app, |a| {
             if let Some(row @ Row::Match(..)) = a.search.selected() {
                 a.open_search_result(row, true);
@@ -303,12 +307,24 @@ const WORKBENCH: &[(&str, Handler)] = &[
     ("list.focusFirst", |app| list_move(app, isize::MIN / 2)),
     ("list.focusLast", |app| list_move(app, isize::MAX / 2)),
     ("list.focusPageDown", |app| {
-        let page = app.explorer.height.max(app.search.height).max(1) as isize;
+        let page = app
+            .explorer
+            .height
+            .max(app.search.height)
+            .max(app.problems.height)
+            .max(app.references.view.height)
+            .max(1) as isize;
 
         list_move(app, page)
     }),
     ("list.focusPageUp", |app| {
-        let page = app.explorer.height.max(app.search.height).max(1) as isize;
+        let page = app
+            .explorer
+            .height
+            .max(app.search.height)
+            .max(app.problems.height)
+            .max(app.references.view.height)
+            .max(1) as isize;
 
         list_move(app, -page)
     }),
@@ -444,7 +460,7 @@ pub fn registry() -> Registry<App> {
 
     register_editor_commands(&mut registry, App::focused_editor);
 
-    for &(id, run) in WORKBENCH {
+    for &(id, run) in WORKBENCH.iter().chain(LANGUAGE) {
         registry.register(id, move |app, _| {
             run(app);
 
@@ -484,6 +500,24 @@ pub fn registry() -> Registry<App> {
         Ok(())
     });
 
+    // With the file's variables, which the editor alone does not know.
+    registry.register("editor.action.insertSnippet", |app, args| {
+        let source = args.and_then(|a| a["snippet"].as_str()).unwrap_or_default();
+
+        let snippet = editor_core::snippet::Snippet::parse(source);
+
+        let Some(doc) = app.active_doc() else {
+            return Ok(());
+        };
+
+        let variables = app.snippet_variables(doc);
+
+        match app.focused_editor() {
+            Some(editor) => editor.insert_snippet(&snippet, (0, 0), &variables, Vec::new()),
+            None => Ok(()),
+        }
+    });
+
     registry.register("editor.action.clipboardPasteAction", |app, _| {
         app.waiting += 1;
 
@@ -494,6 +528,128 @@ pub fn registry() -> Registry<App> {
 
     registry
 }
+
+/// Language server features, the suggest widget, snippets and the Problems and References views.
+const LANGUAGE: &[(&str, Handler)] = &[
+    ("editor.action.triggerSuggest", |app| {
+        app.request_completion(1, None)
+    }),
+    ("acceptSelectedSuggestion", App::accept_suggestion),
+    (
+        "acceptAlternativeSelectedSuggestion",
+        App::accept_suggestion,
+    ),
+    ("hideSuggestWidget", App::hide_suggest),
+    // The first suggestion is always focused.
+    ("focusSuggestion", |_| {}),
+    ("selectNextSuggestion", |app| app.suggest_move(1)),
+    ("selectPrevSuggestion", |app| app.suggest_move(-1)),
+    ("selectNextPageSuggestion", |app| {
+        app.suggest_move(crate::assist::SUGGEST_ROWS as isize)
+    }),
+    ("selectPrevPageSuggestion", |app| {
+        app.suggest_move(-(crate::assist::SUGGEST_ROWS as isize))
+    }),
+    ("editor.action.triggerParameterHints", |app| {
+        app.request_signature(1, None)
+    }),
+    ("closeParameterHints", |app| app.assist.signature = None),
+    ("showNextParameterHint", |app| app.signature_step(1)),
+    ("showPrevParameterHint", |app| app.signature_step(-1)),
+    ("editor.action.showHover", App::show_hover),
+    // VS Code closes its hover with Escape inside the widget; here that is a command.
+    ("tvscode.hideHover", App::hide_popup),
+    ("closeMarkersNavigation", App::hide_popup),
+    ("editor.action.marker.next", |app| {
+        app.goto_marker(true, false)
+    }),
+    ("editor.action.marker.prev", |app| {
+        app.goto_marker(false, false)
+    }),
+    ("editor.action.marker.nextInFiles", |app| {
+        app.goto_marker(true, true)
+    }),
+    ("editor.action.marker.prevInFiles", |app| {
+        app.goto_marker(false, true)
+    }),
+    ("editor.action.revealDefinition", |app| {
+        app.request_locations(
+            "textDocument/definition",
+            "definitionProvider",
+            "Definition",
+        )
+    }),
+    // There is no peek view: peeking goes there.
+    ("editor.action.peekDefinition", |app| {
+        app.request_locations(
+            "textDocument/definition",
+            "definitionProvider",
+            "Definition",
+        )
+    }),
+    ("editor.action.revealDeclaration", |app| {
+        app.request_locations(
+            "textDocument/declaration",
+            "declarationProvider",
+            "Declaration",
+        )
+    }),
+    ("editor.action.goToTypeDefinition", |app| {
+        app.request_locations(
+            "textDocument/typeDefinition",
+            "typeDefinitionProvider",
+            "Type Definition",
+        )
+    }),
+    ("editor.action.goToImplementation", |app| {
+        app.request_locations(
+            "textDocument/implementation",
+            "implementationProvider",
+            "Implementation",
+        )
+    }),
+    ("editor.action.peekImplementation", |app| {
+        app.request_locations(
+            "textDocument/implementation",
+            "implementationProvider",
+            "Implementation",
+        )
+    }),
+    ("editor.action.goToReferences", App::request_references),
+    ("references-view.findReferences", App::request_references),
+    ("references-view.next", |app| app.reference_step(true)),
+    ("references-view.prev", |app| app.reference_step(false)),
+    ("editor.action.rename", App::start_rename),
+    ("editor.action.quickFix", |app| {
+        app.request_code_actions(false)
+    }),
+    ("editor.action.autoFix", |app| {
+        app.request_code_actions(true)
+    }),
+    ("editor.action.formatDocument", |app| {
+        app.request_format(false)
+    }),
+    ("editor.action.formatDocument.none", |app| {
+        app.request_format(false)
+    }),
+    ("editor.action.formatSelection", |app| {
+        app.request_format(true)
+    }),
+    ("workbench.action.showAllSymbols", |app| {
+        app.open_picker("#")
+    }),
+    ("workbench.actions.view.problems", |app| {
+        app.toggle_problems()
+    }),
+    ("workbench.panel.markers.view.focus", |app| {
+        app.show_list(SideView::Problems)
+    }),
+    ("workbench.action.problems.focus", |app| {
+        app.show_list(SideView::Problems)
+    }),
+    ("problems.action.open", |app| app.open_list_row(true)),
+    ("problems.action.openToSide", |app| app.open_list_row(true)),
+];
 
 /// Runs an explorer command only while the explorer has focus.
 fn explorer(app: &mut App, f: impl FnOnce(&mut App)) {
@@ -580,6 +736,10 @@ fn results(app: &mut App, f: impl FnOnce(&mut App)) {
 
 /// `list.focus*` in whichever list has focus.
 fn list_move(app: &mut App, by: isize) {
+    if app.list_focused() {
+        app.list_move(by);
+    }
+
     explorer(app, |a| match by {
         isize::MIN..-1000 => a.explorer.cursor = 0,
         _ => a.explorer.move_by(by),

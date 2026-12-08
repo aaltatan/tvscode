@@ -25,6 +25,8 @@ pub struct HitMap {
     pub groups: Vec<GroupHit>,
     /// The editor area, for split sizes.
     pub area: Rect,
+    /// The active editor's cursor cell and text area, where popups are drawn.
+    pub caret: Option<((u16, u16), Rect)>,
 }
 
 #[derive(Clone, Debug)]

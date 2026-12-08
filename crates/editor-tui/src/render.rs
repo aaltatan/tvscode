@@ -67,9 +67,22 @@ pub(crate) struct Palette {
     slider: Color,
     ruler_find: Color,
     cursor: Color,
+    /// Diagnostics by severity: error, warning, information.
+    problem: [Color; 3],
+    suggest_bg: Color,
+    suggest_selected: Color,
+    suggest_highlight: Color,
+    hover_bg: Color,
 }
 
 impl Palette {
+    /// A diagnostic severity's colour; hints have none.
+    fn severity(&self, severity: u8) -> Option<Color> {
+        self.problem
+            .get(usize::from(severity).checked_sub(1)?)
+            .copied()
+    }
+
     /// Text on a list row: light on the selected row's background.
     fn row_fg(&self, bg: Color) -> Color {
         if bg == self.list_active_bg {
@@ -117,6 +130,15 @@ impl Palette {
             slider: c("scrollbarSlider.background"),
             ruler_find: c("editorOverviewRuler.findMatchForeground"),
             cursor: c("editorCursor.foreground"),
+            problem: [
+                c("editorError.foreground"),
+                c("editorWarning.foreground"),
+                c("editorInfo.foreground"),
+            ],
+            suggest_bg: c("editorSuggestWidget.background"),
+            suggest_selected: c("editorSuggestWidget.selectedBackground"),
+            suggest_highlight: c("editorSuggestWidget.highlightForeground"),
+            hover_bg: c("editorHoverWidget.background"),
         }
     }
 }
@@ -165,6 +187,8 @@ fn paint(app: &mut App, grid: &mut Grid) -> Option<(u16, u16)> {
 
         if app.side_view == SideView::Search {
             search_cursor = draw_search(p, app, grid, rect);
+        } else if matches!(app.side_view, SideView::Problems | SideView::References) {
+            draw_list(p, app, grid, rect);
         } else {
             draw_explorer(p, app, grid, rect);
         }
@@ -183,9 +207,15 @@ fn paint(app: &mut App, grid: &mut Grid) -> Option<(u16, u16)> {
 
     app.hits.groups.clear();
 
+    app.hits.caret = None;
+
     let mut cursor = draw_groups(p, app, grid, area);
 
     draw_status(p, app, grid, height - 1);
+
+    if app.focus == Focus::Editor {
+        draw_assist(p, app, grid);
+    }
 
     if let Some(q) = &mut app.quick_input {
         cursor = draw_quick_input(p, q, grid);
@@ -321,6 +351,8 @@ fn draw_groups(p: &Palette, app: &mut App, grid: &mut Grid, area: Rect) -> Optio
 
         cursor = at;
 
+        app.hits.caret = at.map(|c| (c, text_area));
+
         if app.find.visible {
             let primary = editor.selection().primary();
 
@@ -380,6 +412,8 @@ fn draw_scrollbar(
 
     let ranges = editor.selection().ranges();
 
+    let problems = editor.markers();
+
     for i in 0..height {
         let (a, b) = (start(i), start(i + 1).max(start(i) + 1).min(lines));
 
@@ -400,8 +434,19 @@ fn draw_scrollbar(
 
         let bg = if in_view { p.slider } else { p.bg };
 
+        // Errors and warnings starting in these lines; markers are sorted by start.
+        let problem = problems[problems.partition_point(|m| m.start < from)..]
+            .iter()
+            .take_while(|m| m.start < to)
+            .filter(|m| m.severity <= 2)
+            .map(|m| m.severity)
+            .min()
+            .and_then(|s| p.severity(s));
+
         let (symbol, fg) = if has_cursor {
             ("━", p.cursor)
+        } else if let Some(color) = problem {
+            ("━", color)
         } else if has_match {
             ("━", p.ruler_find)
         } else {
@@ -1203,6 +1248,473 @@ fn put_marked(
     put_str_clipped(grid, x, y, &after, p.sidebar_fg, bg, right);
 }
 
+/// The Problems or References view: locations grouped by file.
+fn draw_list(p: &Palette, app: &mut App, grid: &mut Grid, rect: Rect) {
+    use crate::locations::Row as L;
+
+    clear(grid, rect, p.sidebar_fg, p.sidebar_bg);
+
+    for y in rect.y..rect.y + rect.height {
+        grid.set(rect.x + rect.width, y, "│", 1, p.divider, p.bg);
+    }
+
+    let right = rect.x + rect.width;
+
+    let bottom = rect.y + rect.height;
+
+    let problems = app.side_view == SideView::Problems;
+
+    let title = if problems { " PROBLEMS" } else { " REFERENCES" };
+
+    put_str_clipped(grid, rect.x, rect.y, title, p.dim, p.sidebar_bg, right);
+
+    let mut y = rect.y + 1;
+
+    let rows = app.list_rows();
+
+    let summary = if problems {
+        let (errors, warnings) = app.problem_counts();
+
+        if rows.is_empty() {
+            "No problems have been detected in the workspace.".to_string()
+        } else {
+            format!("{errors} errors, {warnings} warnings")
+        }
+    } else if app.references.items.is_empty() {
+        "No results.".to_string()
+    } else {
+        app.references.title.clone()
+    };
+
+    if y < bottom {
+        put_str_clipped(grid, rect.x + 1, y, &summary, p.dim, p.sidebar_bg, right);
+
+        y += 1;
+    }
+
+    let focused = app.list_focused() && app.quick_input.is_none() && app.picker.is_none();
+
+    let root = app.explorer.root.clone();
+
+    let height = bottom.saturating_sub(y) as usize;
+
+    let view = app.list_view_mut();
+
+    view.height = height;
+
+    view.cursor = view.cursor.min(rows.len().saturating_sub(1));
+
+    if view.cursor < view.top {
+        view.top = view.cursor;
+    } else if height > 0 && view.cursor >= view.top + height {
+        view.top = view.cursor + 1 - height;
+    }
+
+    let (cursor, top) = (view.cursor, view.top);
+
+    for (i, row) in rows.iter().enumerate().skip(top).take(height) {
+        let bg = match (i == cursor, focused) {
+            (true, true) => p.list_active_bg,
+            (true, false) => p.list_inactive_bg,
+            _ => p.sidebar_bg,
+        };
+
+        clear(
+            grid,
+            Rect {
+                y,
+                height: 1,
+                ..rect
+            },
+            p.row_fg(bg),
+            bg,
+        );
+
+        match row {
+            L::File { path, count } => {
+                let (name, dir) = crate::locations::file_label(path, root.as_deref());
+
+                let x = put_str_clipped(
+                    grid,
+                    rect.x,
+                    y,
+                    &format!(" ▾ {name}"),
+                    p.row_fg(bg),
+                    bg,
+                    right,
+                );
+
+                let x = put_str_clipped(grid, x, y, &format!(" {dir}"), p.dim, bg, right);
+
+                let count = format!(" {count} ");
+
+                let width = text_width(&count);
+
+                if x + width < right {
+                    put_str_clipped(
+                        grid,
+                        right - width,
+                        y,
+                        &count,
+                        p.row_fg(bg),
+                        p.list_inactive_bg,
+                        right,
+                    );
+                }
+            }
+            L::Item {
+                label,
+                highlight,
+                detail,
+                severity,
+                ..
+            } => {
+                let mut x = put_str_clipped(grid, rect.x, y, "   ", p.row_fg(bg), bg, right);
+
+                if let Some(s) = severity {
+                    let (icon, color) = match s {
+                        1 => ("⊗", p.problem[0]),
+                        2 => ("⚠", p.problem[1]),
+                        _ => ("ⓘ", p.problem[2]),
+                    };
+
+                    x = put_str_clipped(grid, x, y, icon, color, bg, right);
+
+                    x = put_str_clipped(grid, x, y, " ", p.row_fg(bg), bg, right);
+                }
+
+                let marked: Vec<usize> = highlight.map_or(Vec::new(), |(a, b)| (a..b).collect());
+
+                put_marked(p, grid, x, y, label, &marked, bg, right);
+
+                let x = x + text_width(label);
+
+                if !detail.is_empty() {
+                    put_str_clipped(grid, x, y, &format!("  {detail}"), p.dim, bg, right);
+                }
+            }
+        }
+
+        y += 1;
+    }
+}
+
+/// Splits text into lines no wider than `width` cells.
+fn wrap_lines(lines: &[String], width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+
+    for line in lines {
+        let mut current = String::new();
+
+        let mut used = 0;
+
+        for g in line.graphemes(true) {
+            let w = text::grapheme_width(g, used, 4);
+
+            if used + w > width && !current.is_empty() {
+                out.push(std::mem::take(&mut current));
+
+                used = 0;
+            }
+
+            if g == "\t" {
+                current.push_str(&" ".repeat(w));
+            } else {
+                current.push_str(g);
+            }
+
+            used += w;
+        }
+
+        out.push(current);
+    }
+
+    out
+}
+
+/// A box of lines next to the caret: above it when it fits there and `above`, else below.
+/// Returns its top row.
+#[allow(clippy::too_many_arguments)]
+fn draw_box(
+    grid: &mut Grid,
+    lines: &[(String, Color)],
+    caret: (u16, u16),
+    area: Rect,
+    above: bool,
+    x: u16,
+    bg: Color,
+    width: u16,
+) -> u16 {
+    let h = lines.len() as u16;
+
+    let fits_above = caret.1 >= area.y + h;
+
+    let fits_below = caret.1 + 1 + h <= area.y + area.height;
+
+    let y = if (above && fits_above) || !fits_below && fits_above {
+        caret.1 - h
+    } else {
+        caret.1 + 1
+    };
+
+    let x = x
+        .min((area.x + area.width).saturating_sub(width))
+        .max(area.x);
+
+    for (i, (line, fg)) in lines.iter().enumerate() {
+        let row = y + i as u16;
+
+        clear(
+            grid,
+            Rect {
+                x,
+                y: row,
+                width,
+                height: 1,
+            },
+            *fg,
+            bg,
+        );
+
+        put_str_clipped(grid, x + 1, row, line, *fg, bg, x + width - 1);
+    }
+
+    y
+}
+
+/// Signature help and hover above the caret, the suggest widget below it.
+fn draw_assist(p: &Palette, app: &App, grid: &mut Grid) {
+    let Some((caret, area)) = app.hits.caret else {
+        return;
+    };
+
+    let Some(doc) = app.active_doc() else {
+        return;
+    };
+
+    let Some(editor) = app.docs.get(&doc).map(|d| &d.editor) else {
+        return;
+    };
+
+    let max_width = area.width.min(80);
+
+    if max_width < 10 {
+        return;
+    }
+
+    if let Some(s) = app.assist.signature.as_ref().filter(|s| s.doc == doc) {
+        let (label, active, documentation) = s.shown();
+
+        let count = s.signatures.len();
+
+        let mut lines = vec![label.clone()];
+
+        if !documentation.is_empty() {
+            lines.push(documentation);
+        }
+
+        let wrapped = wrap_lines(&lines, max_width as usize - 2);
+
+        let width = wrapped.iter().map(|l| text_width(l)).max().unwrap_or(0) + 2;
+
+        let width = width.min(max_width);
+
+        let rows: Vec<(String, Color)> = wrapped
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let l = if i == 0 && count > 1 {
+                    format!("{l}  {}/{count}", s.active + 1)
+                } else {
+                    l.clone()
+                };
+
+                (l, p.fg)
+            })
+            .collect();
+
+        let top = draw_box(grid, &rows, caret, area, true, caret.0, p.hover_bg, width);
+
+        // The active parameter stands out, when it is on the first row.
+        if let Some((a, b)) = active {
+            let x = caret
+                .0
+                .min((area.x + area.width).saturating_sub(width))
+                .max(area.x)
+                + 1;
+
+            let first = &wrapped[0];
+
+            let before: String = first.chars().take(a).collect();
+
+            let inside: String = first.chars().skip(a).take(b.saturating_sub(a)).collect();
+
+            put_str_clipped(
+                grid,
+                x + text_width(&before),
+                top,
+                &inside,
+                p.suggest_highlight,
+                p.hover_bg,
+                x + width - 2,
+            );
+        }
+    }
+
+    if let Some(popup) = app.assist.popup.as_ref().filter(|h| h.doc == doc) {
+        let wrapped = wrap_lines(&popup.lines, max_width as usize - 2);
+
+        let wrapped = &wrapped[..wrapped.len().min(15)];
+
+        let width = wrapped.iter().map(|l| text_width(l)).max().unwrap_or(0) + 2;
+
+        let first = popup.severity.and_then(|s| p.severity(s)).unwrap_or(p.fg);
+
+        let rows: Vec<(String, Color)> = wrapped
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (l.clone(), if i == 0 { first } else { p.fg }))
+            .collect();
+
+        draw_box(
+            grid,
+            &rows,
+            caret,
+            area,
+            true,
+            caret.0,
+            p.hover_bg,
+            width.min(max_width),
+        );
+    }
+
+    if let Some(s) = app.assist.suggest.as_ref().filter(|s| s.doc == doc) {
+        let n = s.shown.len().min(crate::assist::SUGGEST_ROWS);
+
+        if n == 0 {
+            return;
+        }
+
+        // Keep the selection in view.
+        let top = if s.selected < s.top {
+            s.selected
+        } else if s.selected >= s.top + n {
+            s.selected + 1 - n
+        } else {
+            s.top
+        };
+
+        let items: Vec<&crate::assist::Item> = s.shown[top..(top + n).min(s.shown.len())]
+            .iter()
+            .filter_map(|&i| s.items.get(i))
+            .collect();
+
+        let label_width = items
+            .iter()
+            .map(|i| text_width(&i.label))
+            .max()
+            .unwrap_or(0);
+
+        let detail_width = items
+            .iter()
+            .map(|i| text_width(&i.detail))
+            .max()
+            .unwrap_or(0);
+
+        let width = (label_width + detail_width.min(30) + 6).clamp(20, max_width.min(60));
+
+        // Lined up with the word being completed.
+        let head = editor.selection().primary().head;
+
+        let typed: String = editor
+            .text()
+            .slice(s.start.min(head)..head)
+            .chars()
+            .collect();
+
+        let x = caret.0.saturating_sub(text_width(&typed) + 3);
+
+        let rows: Vec<(String, Color)> = items.iter().map(|_| (String::new(), p.fg)).collect();
+
+        let y = draw_box(grid, &rows, caret, area, false, x, p.suggest_bg, width);
+
+        let x = x
+            .min((area.x + area.width).saturating_sub(width))
+            .max(area.x);
+
+        let right = x + width;
+
+        for (row, item) in items.iter().enumerate() {
+            let y = y + row as u16;
+
+            let selected = top + row == s.selected;
+
+            let bg = if selected {
+                p.suggest_selected
+            } else {
+                p.suggest_bg
+            };
+
+            let fg = if selected { p.list_active_fg } else { p.fg };
+
+            clear(
+                grid,
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height: 1,
+                },
+                fg,
+                bg,
+            );
+
+            let kind = crate::assist::kind_letter(item.kind);
+
+            put_str_clipped(grid, x + 1, y, kind, p.suggest_highlight, bg, right);
+
+            let label_x = x + 4;
+
+            // The typed chars stand out in the label.
+            let lower = typed.to_lowercase();
+
+            let mut wanted = lower.chars().peekable();
+
+            let mut cx = label_x;
+
+            for g in item.label.graphemes(true) {
+                let hit = wanted
+                    .peek()
+                    .is_some_and(|w| g.to_lowercase().starts_with(*w));
+
+                if hit {
+                    wanted.next();
+                }
+
+                cx = put_str_clipped(
+                    grid,
+                    cx,
+                    y,
+                    g,
+                    if hit { p.suggest_highlight } else { fg },
+                    bg,
+                    right - 1,
+                );
+            }
+
+            let detail_room = right.saturating_sub(cx + 3);
+
+            if detail_room > 3 && !item.detail.is_empty() {
+                let detail: String = item.detail.chars().take(detail_room as usize).collect();
+
+                let dx = right - 1 - text_width(&detail).min(detail_room);
+
+                put_str_clipped(grid, dx, y, &detail, p.dim, bg, right - 1);
+            }
+        }
+    }
+}
+
 /// Line numbers right-aligned, at least 3 digits wide, with one space on each side.
 fn gutter_width(line_count: usize) -> usize {
     line_count.to_string().len().max(3) + 2
@@ -1345,6 +1857,36 @@ fn draw_text_colored(
 
     let spans = if code { editor.syntax().spans() } else { &[] };
 
+    // Diagnostics on the visible lines. An empty one marks the char it starts at.
+    let view_start = shown.first().map_or(0, |&l| rope.line_to_char(l));
+
+    let view_end = shown
+        .last()
+        .map_or(0, |&l| rope.line_to_char((l + 1).min(rope.len_lines())));
+
+    // shortcut: scans the diagnostics before the view; index them if files with many thousands
+    // of diagnostics show it.
+    let problems: Vec<(usize, usize, u8)> = if code {
+        editor
+            .markers()
+            .iter()
+            .take_while(|m| m.start < view_end)
+            .filter(|m| m.severity <= 3 && m.end.max(m.start + 1) > view_start)
+            .map(|m| (m.start, m.end.max(m.start + 1), m.severity))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let problem_at = |pos: usize| {
+        problems
+            .iter()
+            .filter(|m| m.0 <= pos && pos < m.1)
+            .map(|m| m.2)
+            .min()
+            .and_then(|s| p.severity(s))
+    };
+
     let bracket = editor
         .syntax()
         .tree()
@@ -1397,10 +1939,21 @@ fn draw_text_colored(
 
         // A wrapped line's number is on its first row only.
         if gutter > 0 && first_row {
-            let number_fg = if line == cursor_line {
-                p.line_number_active
-            } else {
-                p.line_number
+            let line_start = rope.line_to_char(line);
+
+            let line_end = text::line_end(rope, line);
+
+            // Lines with an error or warning have their number in its colour.
+            let worst = problems
+                .iter()
+                .filter(|m| m.2 <= 2 && m.0 <= line_end && line_start < m.1)
+                .map(|m| m.2)
+                .min();
+
+            let number_fg = match worst.and_then(|s| p.severity(s)) {
+                Some(c) => c,
+                None if line == cursor_line => p.line_number_active,
+                None => p.line_number,
             };
 
             put_str_clipped(
@@ -1542,6 +2095,8 @@ fn draw_text_colored(
             if col + width > left {
                 let (fg, bg) = style(pos);
 
+                let underline = problem_at(pos);
+
                 if g == "\t" || g == " " || col < left || col + width > right {
                     // Whitespace, and wide graphemes cut by the view edge, are spaces, or guides
                     // in the indentation.
@@ -1552,11 +2107,19 @@ fn draw_text_colored(
                             Some(guide_fg) => grid.set(x, y, "│", 1, guide_fg, bg),
                             None => grid.set(x, y, " ", 1, fg, bg),
                         }
+
+                        if let Some(color) = underline {
+                            grid.underline(x, y, color);
+                        }
                     }
                 } else {
                     let mut buf = [0; 4];
 
                     grid.set(x_of(col), y, displayed(g, &mut buf), width, fg, bg);
+
+                    if let Some(color) = underline {
+                        grid.underline(x_of(col), y, color);
+                    }
                 }
             }
 
@@ -1620,12 +2183,24 @@ fn draw_status(p: &Palette, app: &App, grid: &mut Grid, y: u16) {
         grid.set(x, y, " ", 1, p.status_fg, bg);
     }
 
-    let message = match (&app.notice, app.status.is_empty()) {
-        (Some(notice), true) => notice.as_str(),
+    let progress = app.lsp_progress();
+
+    let message = match (&app.notice, app.status.is_empty(), &progress) {
+        (_, true, Some(progress)) => progress.as_str(),
+        (Some(notice), true, _) => notice.as_str(),
         _ => app.status.as_str(),
     };
 
-    let left = format!(" {message}");
+    // Problem counts, as VS Code shows them, once a language server runs.
+    let counts = if app.lsp.servers.is_empty() && app.lsp.diagnostics.is_empty() {
+        String::new()
+    } else {
+        let (errors, warnings) = app.problem_counts();
+
+        format!(" ⊗ {errors} ⚠ {warnings} ")
+    };
+
+    let left = format!("{counts} {message}");
 
     let right = app.active_editor().map(status_items).unwrap_or_default();
 

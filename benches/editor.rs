@@ -12,7 +12,7 @@ use std::time::Duration;
 use criterion::{Criterion, criterion_group, criterion_main};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use editor_core::{Buffer, Range, Selection};
-use editor_tui::app::{App, Dispatcher, Effect};
+use editor_tui::app::{App, Dispatcher, Effect, Job, Msg};
 use editor_tui::explorer::{self, Child, Explorer};
 use editor_tui::grid::Screen;
 use editor_tui::picker::{Picker, Sources};
@@ -122,6 +122,77 @@ fn edit_latency(c: &mut Criterion) {
             render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
         })
     });
+}
+
+/// Typing in a 10 MB file open in a language server that has stopped reading: every keystroke
+/// sends an edit and asks for completions, which must not slow typing down.
+fn stuck_server(c: &mut Criterion) {
+    let text = LINE.repeat(10 * 1024 * 1024 / LINE.len());
+
+    let mut app = App::with_buffer(PathBuf::from("bench.rs"), Buffer::from_text(&text));
+
+    // `with_buffer` dropped the launch of the server it started; start over.
+    app.lsp = Default::default();
+
+    // Any message brings the servers up to date.
+    app.handle(Msg::Tick);
+
+    let launch = app
+        .take_effects()
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Job(Job::Server(l)) => Some(l),
+            _ => None,
+        })
+        .unwrap();
+
+    // The server reads `initialize` and answers, then reads nothing more.
+    let init = launch.rx.recv().unwrap().into_json();
+
+    let capabilities = serde_json::json!({
+        "textDocumentSync": 2,
+        "completionProvider": { "triggerCharacters": ["."] },
+    });
+
+    app.handle(Msg::Lsp {
+        server: launch.server,
+        generation: launch.generation,
+        event: editor_tui::lsp::Event::Message(serde_json::json!({
+            "jsonrpc": "2.0", "id": init["id"], "result": { "capabilities": capabilities },
+        })),
+    });
+
+    let editor = app.active_editor_mut().unwrap();
+
+    let middle = editor.text().line_to_char(editor.text().len_lines() / 2) + 10;
+
+    editor.set_selection(Selection::new(vec![Range::cursor(middle)], 0));
+
+    let mut screen = Screen::new(200, 60);
+
+    render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+
+    let keys = [
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+    ];
+
+    let mut i = 0;
+
+    let mut dispatcher = Dispatcher::with_defaults();
+
+    c.bench_function("edit/keystroke_10mb_stuck_server", |b| {
+        b.iter(|| {
+            dispatcher.handle_key(&mut app, keys[i % 2]);
+
+            i += 1;
+
+            render::draw(&mut app, &mut screen, &mut io::sink()).unwrap();
+        })
+    });
+
+    // Keep the channel open, as a live but stuck process would.
+    drop(launch.rx);
 }
 
 /// One 10 MB line, like minified code, with the cursor near its end.
@@ -469,6 +540,7 @@ criterion_group!(
     benches,
     startup,
     edit_latency,
+    stuck_server,
     long_line,
     large_file,
     folders,

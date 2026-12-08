@@ -290,6 +290,8 @@ impl App {
 
         d.saving = false;
 
+        let ok = result.is_ok();
+
         match result {
             Ok(stamp) => {
                 d.editor.mark_saved(version);
@@ -313,6 +315,10 @@ impl App {
 
         if std::mem::take(&mut d.save_again) {
             self.save(doc);
+        }
+
+        if ok {
+            self.lsp_saved(doc);
         }
 
         self.continue_closing();
@@ -803,6 +809,8 @@ impl App {
                     self.replace_in_files();
                 }
             }
+            Accept::RenameSymbol(doc, pos) => self.rename_to(doc, pos, value),
+            Accept::CodeAction => self.code_action_chosen(selected),
             Accept::Overwrite(doc) => match choice {
                 "Overwrite" => {
                     if let Some(d) = self.docs.get_mut(&doc) {

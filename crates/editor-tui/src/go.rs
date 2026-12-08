@@ -75,6 +75,8 @@ impl App {
     }
 
     pub fn accept_picker(&mut self) {
+        self.forget_symbols();
+
         let Some(mut picker) = self.picker.take() else {
             return;
         };
@@ -89,6 +91,9 @@ impl App {
                 self.pending_command = Some(id);
             }
             Some(Pick::Line(line, col)) => self.goto_line(line, col, true),
+            Some(Pick::Position(path, position, encoding)) => {
+                self.goto_position(path, position, encoding)
+            }
             None => {}
         }
 
@@ -99,6 +104,8 @@ impl App {
 
     /// Closes the picker; a Go to Line preview goes back to where it was.
     pub fn hide_picker(&mut self) {
+        self.forget_symbols();
+
         if self.picker.take().is_none() {
             return;
         }

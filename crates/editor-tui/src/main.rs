@@ -26,7 +26,10 @@ fn main() -> ExitCode {
     }
 
     let result = TerminalGuard::enter().and_then(|guard| {
-        let result = run(arg.map(PathBuf::from), guard.keyboard);
+        // Absolute, as VS Code keeps paths: language servers and sessions need them.
+        let path = arg.map(|a| std::path::absolute(&a).unwrap_or_else(|_| PathBuf::from(a)));
+
+        let result = run(path, guard.keyboard);
 
         drop(guard);
 

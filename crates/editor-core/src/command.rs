@@ -124,6 +124,16 @@ pub const EDITOR_COMMANDS: &[(&str, EditorFn)] = &[
     ("tab", |e, _| e.tab()),
     ("outdent", |e, _| e.outdent_lines()),
     ("editor.action.indentLines", |e, _| e.indent_lines()),
+    ("jumpToNextSnippetPlaceholder", |e, _| e.jump_snippet(true)),
+    ("jumpToPrevSnippetPlaceholder", |e, _| e.jump_snippet(false)),
+    ("leaveSnippet", |e, _| ok(e.leave_snippet())),
+    ("editor.action.insertSnippet", |e, args| {
+        let source = args.and_then(|a| a["snippet"].as_str()).unwrap_or_default();
+
+        let snippet = crate::snippet::Snippet::parse(source);
+
+        e.insert_snippet(&snippet, (0, 0), &|_| None, Vec::new())
+    }),
     ("editor.action.outdentLines", |e, _| e.outdent_lines()),
     ("editor.action.commentLine", |e, _| {
         e.line_comment(CommentMode::Toggle)

@@ -1,6 +1,7 @@
 //! A buffer with its selections, viewport and undo history, and the commands that act on them.
 //! Every command works on the whole selection list.
 
+mod assist;
 mod columns;
 mod edits;
 mod folding;
@@ -26,6 +27,7 @@ use crate::syntax::{self, Syntax, SyntaxRequest, SyntaxResult};
 use crate::text;
 use crate::view::Viewport;
 
+pub use assist::Marker;
 pub use edits::{ClipboardData, title_case};
 pub use lines::CommentMode;
 pub use select::{SearchRequest, SearchResult};
@@ -167,6 +169,11 @@ pub struct Editor {
     reveal: bool,
     /// The word or line a double or triple click selected, which dragging extends from.
     drag_anchor: Option<(usize, usize)>,
+    /// Edits not yet sent to the language server, in its position encoding; `None` without one.
+    sync: Option<(crate::lsp::Encoding, crate::lsp::Pending)>,
+    /// Diagnostics, sorted by start.
+    markers: Vec<Marker>,
+    snippet: Option<assist::Session>,
 }
 
 impl Editor {
@@ -207,6 +214,9 @@ impl Editor {
             indentation: (TAB_SIZE, true, true),
             reveal: true,
             drag_anchor: None,
+            sync: None,
+            markers: Vec::new(),
+            snippet: None,
         }
     }
 
@@ -407,6 +417,8 @@ impl Editor {
     }
 
     fn after_history_step(&mut self, selection: Selection) {
+        self.snippet = None;
+
         self.selection = self.clamped(selection);
 
         self.reveal_cursors();
@@ -443,6 +455,8 @@ impl Editor {
         self.auto_closed.clear();
 
         self.clear_transient();
+
+        self.check_snippet();
 
         self.reveal_cursors();
     }
@@ -540,6 +554,8 @@ impl Editor {
 
         self.clear_transient();
 
+        self.check_snippet();
+
         self.reveal_cursors();
 
         self.cursor_undo.clear();
@@ -603,6 +619,10 @@ impl Editor {
         }
 
         self.syntax.edit(self.buffer.text(), changes);
+
+        self.record_sync(changes);
+
+        self.map_markers(changes);
 
         self.map_folds(changes);
 
@@ -704,6 +724,12 @@ impl Editor {
     /// Replaces the whole text, e.g. when a file finishes loading. Clears the history, detects
     /// the indentation again and keeps every view, with cursors moved to the start.
     pub fn replace_buffer(&mut self, buffer: Buffer) {
+        self.sync_full();
+
+        self.markers.clear();
+
+        self.snippet = None;
+
         self.checkpoints.get_mut().clear();
 
         self.rows.get_mut().clear();

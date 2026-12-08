@@ -31,6 +31,12 @@ fn editor_from(lang: Language, before: &str) -> Editor {
 fn step(editor: &mut Editor, step: &str) {
     if let Some(text) = step.strip_prefix("type:") {
         editor.type_text(&text.replace('␣', " ")).unwrap();
+    } else if let Some(source) = step.strip_prefix("snippet:") {
+        let snippet = crate::snippet::Snippet::parse(&source.replace('␣', " "));
+
+        editor
+            .insert_snippet(&snippet, (0, 0), &|_| None, Vec::new())
+            .unwrap();
     } else {
         let run = EDITOR_COMMANDS
             .iter()
@@ -1039,4 +1045,114 @@ fn undo_after_a_load_is_clean() {
     editor.undo().unwrap();
 
     assert!(!editor.is_dirty());
+}
+
+/// Snippet sessions: `snippet:` inserts at every cursor; Tab and Shift+Tab move between tabstops.
+#[test]
+fn snippet_sessions() {
+    check(&[
+        ("a|", "snippet:f(${1:x},${2:y})$0", "af([x|,y)"),
+        (
+            "a|",
+            "snippet:f(${1:x},${2:y})$0 jumpToNextSnippetPlaceholder",
+            "af(x,[y|)",
+        ),
+        (
+            "a|",
+            "snippet:f(${1:x},${2:y})$0 jumpToNextSnippetPlaceholder jumpToNextSnippetPlaceholder",
+            "af(x,y)|",
+        ),
+        // Typing replaces the placeholder and stays in it.
+        (
+            "a|",
+            "snippet:(${1:x})${2:z} type:abc jumpToNextSnippetPlaceholder",
+            "a(abc)[z|",
+        ),
+        // Linked tabstops edit together.
+        ("|", "snippet:${1:n}=${1:n} type:q", "q|=q|"),
+        // Every cursor gets the snippet.
+        (
+            "|\n|",
+            "snippet:<${1:a}> type:b jumpToNextSnippetPlaceholder",
+            "<b>|\n<b>|",
+        ),
+        (
+            "|",
+            "snippet:${1:a}${2:b} jumpToNextSnippetPlaceholder jumpToPrevSnippetPlaceholder",
+            "[a|b",
+        ),
+        // Leaving the session, or moving out of the tabstop, ends it.
+        (
+            "|",
+            "snippet:${1:a}-${2:b} leaveSnippet jumpToNextSnippetPlaceholder",
+            "[a|-b",
+        ),
+        (
+            "x|",
+            "snippet:${1:a}-${2:b} cursorHome jumpToNextSnippetPlaceholder",
+            "|xa-b",
+        ),
+        // A transform applies to its occurrence as the cursor leaves the tabstop.
+        (
+            "|",
+            "snippet:${1:ab}=${1/(.*)/${1:/upcase}/} type:cd jumpToNextSnippetPlaceholder",
+            "cd=CD|",
+        ),
+        // Line breaks take the line's indentation, and the snippet is one undo step.
+        ("  |\n", "snippet:{\n\t$0\n} undo", "  |\n"),
+        ("  |\n", "snippet:{\n\t$0\n}", "  {\n      |\n  }\n"),
+    ]);
+}
+
+/// Edits are recorded for the language server, back to front, in its position encoding.
+#[test]
+fn sync_records_content_changes() {
+    use crate::lsp::{ContentChange, Encoding, Pending, Position};
+
+    let mut editor = editor_from(language::PLAINTEXT, "€|a\n|b");
+
+    let pos = |line, character| Position { line, character };
+
+    editor.start_sync(Encoding::Utf16);
+
+    editor.type_text("x").unwrap();
+
+    assert_eq!(
+        editor.take_sync(),
+        Pending::Changes(vec![
+            ContentChange {
+                start: pos(1, 0),
+                end: pos(1, 0),
+                text: "x".into(),
+            },
+            ContentChange {
+                start: pos(0, 1),
+                end: pos(0, 1),
+                text: "x".into(),
+            },
+        ])
+    );
+
+    assert_eq!(editor.take_sync(), Pending::Nothing);
+
+    editor.replace_buffer(Buffer::from_text("new"));
+
+    assert_eq!(editor.take_sync(), Pending::Full);
+}
+
+/// Diagnostics move with edits around them.
+#[test]
+fn markers_follow_edits() {
+    let mut editor = editor_from(language::PLAINTEXT, "|ab cd");
+
+    editor.set_markers(vec![Marker {
+        start: 3,
+        end: 5,
+        severity: 1,
+        index: 0,
+    }]);
+
+    editor.type_text("xy").unwrap();
+
+    assert_eq!((editor.markers()[0].start, editor.markers()[0].end), (5, 7));
 }

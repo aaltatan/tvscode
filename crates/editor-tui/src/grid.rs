@@ -3,7 +3,7 @@
 use std::io::{self, Write};
 use std::mem;
 
-use crossterm::style::{Color, Colors, SetColors};
+use crossterm::style::{Attribute, Color, Colors, SetAttribute, SetColors, SetUnderlineColor};
 use crossterm::{cursor, queue, terminal};
 
 const SYMBOL_CAP: usize = 22;
@@ -45,6 +45,8 @@ pub struct Cell {
     symbol: Symbol,
     pub fg: Color,
     pub bg: Color,
+    /// A wavy underline in this colour, for diagnostics.
+    pub underline: Option<Color>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,7 @@ impl Grid {
             symbol: Symbol::new(" "),
             fg: Color::Reset,
             bg: Color::Reset,
+            underline: None,
         };
 
         Self {
@@ -82,6 +85,7 @@ impl Grid {
             symbol: Symbol::new(" "),
             fg,
             bg,
+            underline: None,
         };
 
         self.cells.fill(blank);
@@ -99,6 +103,7 @@ impl Grid {
             symbol: Symbol::new(symbol),
             fg,
             bg,
+            underline: None,
         };
 
         for cell in &mut self.cells[i + 1..i + width] {
@@ -106,6 +111,7 @@ impl Grid {
                 symbol: Symbol::CONTINUATION,
                 fg,
                 bg,
+                underline: None,
             };
         }
     }
@@ -121,6 +127,13 @@ impl Grid {
                     .collect()
             })
             .collect()
+    }
+
+    /// Underlines the cell at `(x, y)` with a wavy line.
+    pub fn underline(&mut self, x: u16, y: u16, color: Color) {
+        if let Some(cell) = self.cell_mut(x, y) {
+            cell.underline = Some(color);
+        }
     }
 
     pub fn cell_mut(&mut self, x: u16, y: u16) -> Option<&mut Cell> {
@@ -173,6 +186,8 @@ impl Screen {
 
         let mut colors: Option<(Color, Color)> = None;
 
+        let mut underline: Option<Color> = None;
+
         let width = self.current.width;
 
         for (i, (cell, old)) in self
@@ -200,6 +215,19 @@ impl Screen {
                 colors = Some((cell.fg, cell.bg));
             }
 
+            if underline != cell.underline {
+                match cell.underline {
+                    Some(color) => queue!(
+                        out,
+                        SetUnderlineColor(color),
+                        SetAttribute(Attribute::Undercurled)
+                    )?,
+                    None => queue!(out, SetAttribute(Attribute::NoUnderline))?,
+                }
+
+                underline = cell.underline;
+            }
+
             let bytes = cell.symbol.as_bytes();
 
             out.extend_from_slice(bytes);
@@ -207,6 +235,10 @@ impl Screen {
             at = (bytes.len() == 1 && bytes[0].is_ascii_graphic() || bytes == b" ")
                 .then_some((x + 1, y))
                 .filter(|&(x, _)| x < width);
+        }
+
+        if underline.is_some() {
+            queue!(out, SetAttribute(Attribute::NoUnderline))?;
         }
 
         if let Some((x, y)) = cursor_at {

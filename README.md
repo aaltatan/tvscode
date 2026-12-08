@@ -21,6 +21,7 @@ This is the editor only. It is not a VS Code port and does not run VS Code exten
 - Syntax highlighting with tree-sitter, colour themes
 - `settings.json` and `keybindings.json` in VS Code's format
 - Mouse support (click, drag select, scroll, `Alt+Click` to add a cursor)
+- Language servers (LSP): diagnostics, completion with snippets, hover, signature help, go to definition, references, rename, code actions, formatting, workspace symbols. See [docs/configuration.md](docs/configuration.md#language-servers).
 
 ### Out of scope
 
@@ -28,10 +29,6 @@ This is the editor only. It is not a VS Code port and does not run VS Code exten
 - Debugger, integrated terminal, source control UI
 - Settings UI, webviews, notebooks
 - Remote editing
-
-### Undecided
-
-- **LSP** (completion, diagnostics, go to definition, rename). Not in the first versions, but the architecture must not block it. See the final phase in [PHASES.md](PHASES.md).
 
 ## Tech stack
 

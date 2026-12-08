@@ -1,6 +1,7 @@
 //! Terminal front end: input decoding, layout, rendering and the event loop.
 
 pub mod app;
+pub mod assist;
 pub mod clipboard;
 mod commands;
 pub mod config;
@@ -10,6 +11,10 @@ mod go;
 pub mod grid;
 pub mod input;
 pub mod layout;
+pub mod locations;
+pub mod lsp;
+#[cfg(test)]
+mod lsp_tests;
 pub mod mouse;
 pub mod picker;
 pub mod quick_input;
