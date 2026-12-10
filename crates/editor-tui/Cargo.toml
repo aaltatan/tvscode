@@ -19,7 +19,7 @@ workspace = true
 [dependencies]
 arboard = { version = "3.7.0", default-features = false }
 crossterm = "0.29.0"
-editor-core = { version = "0.1.0", path = "../editor-core" }
+editor-core = { version = "0.1.0-beta.1", path = "../editor-core" }
 grep-regex = "0.1.15"
 grep-searcher = "0.1.18"
 ignore = "0.4.35"

@@ -10,7 +10,7 @@ tvscode reads VS Code's own files from its config folder, so you can copy yours 
 
 - `settings.json`: settings (see below)
 - `keybindings.json`: your keybindings, layered on VS Code's defaults. `-command` entries remove a default.
-- `themes/`: VS Code colour theme files (see [the themes README](../assets/themes/README.md))
+- `themes/`: VS Code colour theme files (see [the themes README](https://github.com/aaltatan/tvscode/blob/main/assets/themes/README.md))
 
 Both JSON files allow comments and trailing commas. They reload as soon as they change on disk. A file with errors is reported in the status bar, and the last good version stays in effect.
 

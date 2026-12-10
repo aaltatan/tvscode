@@ -25,6 +25,15 @@ fn main() -> ExitCode {
         return check_keys();
     }
 
+    if matches!(
+        arg.as_deref().and_then(|a| a.to_str()),
+        Some("--version" | "-V")
+    ) {
+        println!("tvscode {}", env!("CARGO_PKG_VERSION"));
+
+        return ExitCode::SUCCESS;
+    }
+
     let result = TerminalGuard::enter().and_then(|guard| {
         // Absolute, as VS Code keeps paths: language servers and sessions need them.
         let path = arg.map(|a| std::path::absolute(&a).unwrap_or_else(|_| PathBuf::from(a)));

@@ -39,7 +39,7 @@ jobs:
         run: |
           name=tvscode-${{ github.ref_name }}-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/tvscode README.md "$name"/
+          cp target/${{ matrix.target }}/release/tvscode README.md CHANGELOG.md LICENSE "$name"/
           tar czf "$name.tar.gz" "$name"
       - name: Package (Windows)
         if: runner.os == 'Windows'
@@ -47,10 +47,12 @@ jobs:
         run: |
           $name = "tvscode-${{ github.ref_name }}-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/tvscode.exe, README.md $name
+          Copy-Item target/${{ matrix.target }}/release/tvscode.exe, README.md, CHANGELOG.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             tvscode-*.tar.gz
             tvscode-*.zip
+          # Tags with a suffix, such as v0.1.0-beta.1, are prereleases.
+          prerelease: ${{ contains(github.ref_name, '-') }}

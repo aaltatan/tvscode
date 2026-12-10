@@ -1,8 +1,36 @@
-# TUI Code (working title)
+# tvscode
+
+[![CI](https://github.com/aaltatan/tvscode/actions/workflows/ci.yml/badge.svg)](https://github.com/aaltatan/tvscode/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/aaltatan/tvscode?include_prereleases)](https://github.com/aaltatan/tvscode/releases)
 
 A terminal text editor that behaves like VS Code's editor: the same keyboard shortcuts, the same command names, the same editing model. Written in Rust, with performance as a hard requirement.
 
 This is the editor only. It is not a VS Code port and does not run VS Code extensions.
+
+> **Status: beta.** 0.1.0-beta.1 is the first release for testing. Please report problems on [GitHub issues](https://github.com/aaltatan/tvscode/issues). Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+**Documentation:** <https://aaltatan.github.io/tvscode/>
+
+## Features
+
+- VS Code's default keymaps for Windows, macOS and Linux. Your own `keybindings.json` and `settings.json` work unchanged.
+- Editing:
+  - Multi-cursor and column selection.
+  - Line operations, comment toggling and auto-closing pairs.
+  - Undo that restores your cursors.
+- Tabs, split editors, a file explorer, quick open, the command palette, and go to line or symbol.
+- Find and replace with regex, and search and replace across files.
+- tree-sitter highlighting for 14 languages, folding, bracket pair colours, and VS Code colour themes.
+- Language servers: diagnostics, completion with snippets, hover, go to definition, references, rename, code actions and formatting.
+- Mouse support, word wrap, session restore and hot exit.
+- A single native binary that starts instantly and stays responsive on files of 1 GB.
+
+## Documentation
+
+- [Using tvscode](docs/usage.md): what the editor does and the keys for it
+- [Configuration](docs/configuration.md): settings, keybindings, themes, sessions and language servers
+- [Terminal setup](docs/terminals.md): how to configure your terminal so every shortcut reaches the editor
+- [Unimplemented commands](docs/unimplemented-commands.md): VS Code commands that are not available yet
 
 ## Goals
 
@@ -125,13 +153,13 @@ Linux, macOS and Windows. The default keymap is platform-specific, as in VS Code
 
 ## Install
 
-Download the archive for your platform from the GitHub release. Builds cover x86-64 Linux, macOS on Apple silicon and Intel, and x86-64 Windows. Put `tvscode` (`tvscode.exe` on Windows) somewhere on your `PATH`. Or build it with Rust stable:
+Download the archive for your platform from the [releases page](https://github.com/aaltatan/tvscode/releases). Builds cover x86-64 Linux, macOS on Apple silicon and Intel, and x86-64 Windows. Put `tvscode` (`tvscode.exe` on Windows) somewhere on your `PATH`. Or build it with Rust stable:
 
 ```
-cargo install --locked --path crates/editor-tui
+cargo install --locked --git https://github.com/aaltatan/tvscode editor-tui
 ```
 
-Then run `tvscode [folder or file]`. To list the shortcuts your terminal cannot deliver, run `tvscode --check-keys`.
+Then run `tvscode [folder or file]`. To list the shortcuts your terminal cannot deliver, run `tvscode --check-keys`. To print the version, run `tvscode --version`.
 
 Releases are built by `.github/workflows/release.yml` when a `v*` tag is pushed.
 
