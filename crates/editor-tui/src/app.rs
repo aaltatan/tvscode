@@ -2011,11 +2011,23 @@ mod tests {
 
         let active = |app: &App| app.docs[&app.active_doc().unwrap()].name();
 
-        press(&mut d, &mut app, &[key(KeyCode::PageUp, primary_mod())]);
+        // Ctrl+PageUp and Ctrl+PageDown (Alt+Cmd+Left and Alt+Cmd+Right on macOS).
+        let (previous, next) = if cfg!(target_os = "macos") {
+            let mods = KeyModifiers::ALT | KeyModifiers::SUPER;
+
+            (key(KeyCode::Left, mods), key(KeyCode::Right, mods))
+        } else {
+            (
+                key(KeyCode::PageUp, KeyModifiers::CONTROL),
+                key(KeyCode::PageDown, KeyModifiers::CONTROL),
+            )
+        };
+
+        press(&mut d, &mut app, &[previous]);
 
         assert_eq!(active(&app), "b");
 
-        press(&mut d, &mut app, &[key(KeyCode::PageDown, primary_mod())]);
+        press(&mut d, &mut app, &[next]);
 
         assert_eq!(active(&app), "c");
 
@@ -2041,11 +2053,20 @@ mod tests {
 
         app.activate_tab(0);
 
-        press(
-            &mut d,
-            &mut app,
-            &[key(KeyCode::PageDown, primary_mod() | KeyModifiers::SHIFT)],
-        );
+        // Ctrl+Shift+PageDown (Cmd+K Shift+Cmd+Right on macOS).
+        let move_right: &[KeyEvent] = if cfg!(target_os = "macos") {
+            &[
+                primary('k'),
+                key(KeyCode::Right, KeyModifiers::SUPER | KeyModifiers::SHIFT),
+            ]
+        } else {
+            &[key(
+                KeyCode::PageDown,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )]
+        };
+
+        press(&mut d, &mut app, move_right);
 
         assert_eq!(tab_names(&app), ["b", "a", "c"]);
     }
@@ -2130,15 +2151,18 @@ mod tests {
 
         assert_eq!(app.files.len(), 2);
 
-        // Right expands `src`; Down, Enter opens lib.rs and focuses the editor.
+        // Right expands `src`; Down, Enter opens lib.rs and focuses the editor. On macOS Enter
+        // renames, and Cmd+Down opens.
+        let open_key = if cfg!(target_os = "macos") {
+            key(KeyCode::Down, KeyModifiers::SUPER)
+        } else {
+            plain(KeyCode::Enter)
+        };
+
         press(
             &mut d,
             &mut app,
-            &[
-                plain(KeyCode::Right),
-                plain(KeyCode::Down),
-                plain(KeyCode::Enter),
-            ],
+            &[plain(KeyCode::Right), plain(KeyCode::Down), open_key],
         );
 
         assert_eq!(tab_names(&app), ["lib.rs"]);
@@ -2193,14 +2217,17 @@ mod tests {
             Some("Move to Trash")
         );
 
+        // Shift+Delete (Alt+Cmd+Backspace on macOS).
+        let delete = if cfg!(target_os = "macos") {
+            key(KeyCode::Backspace, KeyModifiers::ALT | KeyModifiers::SUPER)
+        } else {
+            key(KeyCode::Delete, KeyModifiers::SHIFT)
+        };
+
         press(
             &mut d,
             &mut app,
-            &[
-                plain(KeyCode::Esc),
-                key(KeyCode::Delete, KeyModifiers::SHIFT),
-                plain(KeyCode::Enter),
-            ],
+            &[plain(KeyCode::Esc), delete, plain(KeyCode::Enter)],
         );
 
         assert!(!dir.join("readme.md").exists());
