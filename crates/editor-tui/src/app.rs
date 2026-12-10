@@ -2171,13 +2171,20 @@ mod tests {
 
         assert_eq!(text(&app), "fn x() {}\n");
 
-        // Ctrl+Shift+E goes back to the explorer; F2 renames lib.rs and its open document.
+        // Ctrl+Shift+E goes back to the explorer; F2 (Enter on macOS) renames lib.rs and its
+        // open document.
+        let rename = if cfg!(target_os = "macos") {
+            plain(KeyCode::Enter)
+        } else {
+            plain(KeyCode::F(2))
+        };
+
         press(
             &mut d,
             &mut app,
             &[
                 key(KeyCode::Char('E'), primary_mod() | KeyModifiers::SHIFT),
-                plain(KeyCode::F(2)),
+                rename,
             ],
         );
 
